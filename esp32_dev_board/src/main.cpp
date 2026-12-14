@@ -4,7 +4,7 @@
  * ============================================================================
  *
  * Receives navigation commands from ESP32-CAM via Serial
- * Controls L298N motor driver + servos + ToF sensor
+ * Controls L298N motor driver + ToF sensor
  * Includes WiFi web interface for manual control
  *
  * PlatformIO Settings:
@@ -12,14 +12,12 @@
  *   Framework: Arduino
  *
  * Required Libraries:
- *   - ESP32Servo
  *   - VL53L0X (Pololu)
  *
  * ============================================================================
  */
 
 #include <Arduino.h>
-#include <ESP32Servo.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Wire.h>
@@ -30,34 +28,26 @@
 // ============================================================================
 
 // ----- WiFi Credentials -----
-const char* WIFI_SSID = "Munchipuff";
-const char* WIFI_PASSWORD = "stanleY1";
-
-// const char* WIFI_SSID = "Munchi Family";
-// const char* WIFI_PASSWORD = "munchifatS1";
+// Put your real network in src/wifi_secret.h (git-ignored, so it never reaches GitHub).
+// Without that file, edit the two lines below.
+#if __has_include("wifi_secret.h")
+#include "wifi_secret.h"
+#else
+const char* WIFI_SSID = "YourWiFiName";
+const char* WIFI_PASSWORD = "YourWiFiPassword";
+#endif
 
 // ----- Serial Communication -----
 #define RXD2 16
 #define TXD2 17
 
 // ----- L298N Motor Pins -----
-// IN1+IN2 (GPIO13+14) → OUT1/OUT2 → Left motors
-// IN3+IN4 (GPIO33+32) → OUT3/OUT4 → Right motors
-#define LEFT_FWD   33  // IN3
+// IN1+IN2 (GPIO13+14) → OUT1/OUT2 (MOTOA) → Right motors
+// IN3+IN4 (GPIO33+32) → OUT3/OUT4 (MOTOB) → Left motors
+#define LEFT_FWD   33  // IN3  (the IN3 wire is on GPIO33; using 27 here left IN3 floating and the left wheels kept spinning)
 #define LEFT_BWD   32  // IN4
 #define RIGHT_FWD  13  // IN1
 #define RIGHT_BWD  14  // IN2
-
-// ----- Servo Pins -----
-#define LIFT_SERVO_PIN 25
-
-// ----- Servo Positions -----
-#define SERVO_CENTER 70
-#define SERVO_LEFT   130
-#define SERVO_RIGHT  10
-#define LIFT_DOWN    90
-#define LIFT_UP      0
-#define LIFT_MID     45
 
 // ----- ToF Distance Thresholds (cm) -----
 #define OBSTACLE_DISTANCE_CM 20
@@ -78,16 +68,14 @@ const char* WIFI_PASSWORD = "stanleY1";
 // ============================================================================
 
 WebServer server(80);
-Servo liftServoMotor;
 VL53L0X tofSensor;
 
 bool tofAvailable = false;
 bool isTrackingTarget = false;
 bool isSearching = false;
-bool isPaused = false;
+bool isPaused = true;   // boot paused: ignore camera commands until RESUME
 int searchDirection = 1;
-int currentServoAngle = SERVO_CENTER;
-String currentStatus = "STOPPED";
+String currentStatus = "PAUSED";
 String esp32CamIP = "";
 
 unsigned long lastCommandTime = 0;
@@ -127,9 +115,6 @@ void steerLeft();
 void steerRight();
 void stopMotors();
 
-// Servos
-void liftArm(int angle);
-
 // Sensors
 bool isObstacleAhead();
 
@@ -148,14 +133,8 @@ void setup() {
     pinMode(RIGHT_BWD, OUTPUT);
     stopMotors();
 
-    // Lift servo
-    ESP32PWM::allocateTimer(0);
-    liftServoMotor.setPeriodHertz(50);
-    liftServoMotor.attach(LIFT_SERVO_PIN, 500, 2400);
-    liftServoMotor.write(LIFT_DOWN);
-
     // ToF sensor
-    Wire.begin();
+    Wire.begin(21, 22);   // SDA=21, SCL=22
     if (tofSensor.init()) {
         tofAvailable = true;
         tofSensor.setTimeout(200);
@@ -173,7 +152,6 @@ void setup() {
 
     Serial.println("\nWiring:");
     Serial.println("  L298N: IN1=13, IN2=14, IN3=33, IN4=32");
-    Serial.println("  Servo: Lift=25");
     Serial.println("  Serial: RX=16 (from ESP32-CAM)");
     Serial.println("  ToF: SDA=21, SCL=22\n");
 }
@@ -300,7 +278,6 @@ void handleRoot() {
         .btn-stop { background: #f44336; color: white; }
         .btn-resume { background: #8bc34a; color: white; }
         .btn-other { background: #ff9800; color: white; }
-        .btn-lift { background: #00bcd4; color: white; }
         .btn-reset { background: #9c27b0; color: white; }
         .btn-stream { background: #e91e63; color: white; }
         .btn:active { transform: scale(0.95); }
@@ -340,8 +317,6 @@ void handleRoot() {
     <div class="row"><button class="btn btn-move" onclick="send('BACKWARD')">BWD</button></div>
     <div class="row">
         <button class="btn btn-other" onclick="send('SEARCH')">SEARCH</button>
-        <button class="btn btn-lift" onclick="send('LIFT_UP')">LIFT UP</button>
-        <button class="btn btn-lift" onclick="send('LIFT_DOWN')">LIFT DOWN</button>
     </div>
 
     <div class="section-label">Sensor Log</div>
@@ -531,19 +506,6 @@ void processCommand(String cmd) {
         stopMotors();
         currentStatus = "SEARCH_LEFT";
     }
-    else if (cmd == "LIFT_UP") {
-        liftArm(LIFT_UP);
-        currentStatus = "LIFT_UP";
-    }
-    else if (cmd == "LIFT_DOWN") {
-        liftArm(LIFT_DOWN);
-        currentStatus = "LIFT_DOWN";
-    }
-    else if (cmd.startsWith("LIFT ")) {
-        int angle = cmd.substring(5).toInt();
-        liftArm(angle);
-        currentStatus = "LIFT " + String(angle);
-    }
     else if (cmd == "IP" || cmd == "STATUS") {
         Serial.print("IP: ");
         Serial.println(WiFi.localIP());
@@ -683,17 +645,7 @@ void stopMotors() {
 }
 
 // ============================================================================
-// SECTION 9: SERVO CONTROL
-// ============================================================================
-
-void liftArm(int angle) {
-    angle = constrain(angle, 0, 180);
-    liftServoMotor.write(angle);
-}
-
-
-// ============================================================================
-// SECTION 10: SENSOR FUNCTIONS
+// SECTION 9: SENSOR FUNCTIONS
 // ============================================================================
 
 bool isObstacleAhead() {

@@ -112,20 +112,20 @@ Before setting up the camera, let's make sure the motors work.
 ┌─────────────────────────────────────────┐
 │            ROVER CONTROL                │
 │                                         │
-│              [FORWARD]                  │
+│                [FWD]                    │
 │                                         │
 │    [LEFT]  [PAUSE] [RESUME]  [RIGHT]    │
 │                                         │
-│              [BACKWARD]                 │
+│                [BWD]                    │
 │                                         │
-│    [SEARCH]  [LIFT UP]  [LIFT DOWN]     │
+│               [SEARCH]                  │
 └─────────────────────────────────────────┘
 ```
 
-4. Click **FORWARD** - do the wheels spin forward?
-5. Click **BACKWARD** - do they spin backward?
+4. Click **FWD** - do the wheels spin forward?
+5. Click **BWD** - do they spin backward?
 6. Click **LEFT** and **RIGHT** - does it turn?
-7. Try **LIFT UP** and **LIFT DOWN** for the servo
+7. Click **SEARCH** - does it turn a little to the right, on the spot?
 
 **Troubleshooting Motors:**
 | Problem | Solution |
@@ -244,8 +244,27 @@ Now capture **100-200 images** of your object:
 
 Also capture ~50 images with NO object visible:
 1. Change class name to `background`
-2. Capture images of empty backgrounds
+2. Capture images of empty backgrounds AND random objects that are NOT your target
 3. This helps the AI know when the object is NOT present
+
+**What counts as "background"?**
+- Empty scenes (walls, floors, tables)
+- Random objects that are NOT your target (cups, books, hands, other toys)
+- Cluttered environments
+- Various lighting conditions
+
+**Why is this important?**
+
+Without background images, your AI might:
+- See your object everywhere (false positives)
+- Be unable to tell when the object is missing
+- Make overconfident wrong predictions
+
+Think of it like teaching someone to recognize an apple - you also need to show them "this is NOT an apple" examples!
+
+**Recommended mix:**
+- ~20 empty/plain backgrounds
+- ~30 with random objects
 
 ---
 
@@ -363,20 +382,19 @@ You should see detection messages when you point the camera at your object!
 2. Watch the Serial Monitor
 3. You should see: `Detected: [your_object] (85%)`
 
-### Test 2: Manual Control
-
-1. Open the rover web interface: `http://[ROVER-IP]/`
-2. Test the buttons: FORWARD, BACKWARD, LEFT, RIGHT
-3. Make sure motors respond correctly
-
-### Test 3: Autonomous Mode
+### Test 2: Autonomous Mode
 
 1. Place your object on the floor
 2. Position the rover a few feet away
 3. The rover should:
    - Search by spinning when it doesn't see the object
    - Move toward the object when it detects it
-   - Stop when it reaches the object
+   - Stop when it gets close (ToF sensor detects ~10cm or less)
+
+**How the stop works:**
+1. ToF sensor continuously measures distance to objects ahead
+2. When distance < 10cm while the rover is tracking the object → rover stops
+3. Mission complete!
 
 ---
 
@@ -392,26 +410,133 @@ You should see detection messages when you point the camera at your object!
 
 ---
 
-## Understanding the Code
+## How It All Works
 
-### ESP32-CAM (main.cpp)
+Understanding how all the pieces work together will help you debug issues and customize your rover!
 
-The camera code does this in a loop:
-1. Capture a frame from camera
-2. Run the AI model on the frame
-3. If object detected:
-   - Calculate where it is (left, center, right)
-   - Send command to rover (SLOW, TURN_LEFT, etc.)
-4. If no object detected for 3 frames:
-   - Send SEARCH command
+### The Two Brains
 
-### ESP32 Dev Board (main.cpp)
+Your rover has **two separate microcontrollers** that talk to each other:
 
-The rover code does this in a loop:
-1. Listen for commands from ESP32-CAM
-2. Execute the command (move motors)
-3. Check ToF sensor for obstacles
-4. Provide web interface for manual control
+```
+┌─────────────────┐                        ┌─────────────────┐
+│   ESP32-CAM     │   ── Serial Wire ───>  │  ESP32 Dev Board│
+│   (The Eyes)    │      (GPIO TX→RX16)    │  (The Muscles)  │
+│                 │                        │                 │
+│ • Camera        │                        │ • Motors (L298N)│
+│ • AI Model      │                        │ • ToF Sensor    │
+│ • Decision      │                        │ • Web Interface │
+│   Making        │                        │                 │
+└─────────────────┘                        └─────────────────┘
+```
+
+**Note:** The two boards are connected by a physical wire (Serial communication), NOT WiFi. WiFi is only used for the web control interface and camera streaming to your browser.
+
+### The Full Flow
+
+Here's what happens every moment your rover is running:
+
+```
+1. CAPTURE     ESP32-CAM takes a photo (96x96 pixels)
+      ↓
+2. DETECT      AI model analyzes the image
+      ↓         "Is my object in this image? Where?"
+      ↓
+3. DECIDE      Based on object position, choose action
+      ↓         (turn left, turn right, forward, search)
+      ↓
+4. SEND        ESP32-CAM sends command via Serial wire
+      ↓         Example: "TURN_LEFT" sent over GPIO TX pin
+      ↓
+5. EXECUTE     ESP32 Dev Board receives command, moves motors
+      ↓
+6. CHECK       ToF sensor measures distance
+      ↓         If close enough → stop!
+      ↓
+7. REPEAT      Loop back to step 1 (several times per second)
+```
+
+### How the AI Decides Where to Go
+
+The camera image is divided into zones. The AI looks at WHERE in the image the object appears:
+
+```
+┌─────────────────────────────┐
+│  LEFT   │  CENTER  │  RIGHT │
+│  ZONE   │   ZONE   │  ZONE  │
+│         │          │        │
+│ Object  │  Object  │ Object │
+│  here?  │   here?  │  here? │
+│    ↓    │     ↓    │    ↓   │
+│  TURN   │    GO    │  TURN  │
+│  LEFT   │ FORWARD  │  RIGHT │
+└─────────────────────────────┘
+```
+
+**Decision Logic:**
+```
+┌───────────────────────┬─────────────┬─────────────────────┐
+│ Object Position       │ Object Size │ Command Sent        │
+├───────────────────────┼─────────────┼─────────────────────┤
+│ Left side of image    │ Any         │ TURN_LEFT           │
+│ Right side of image   │ Any         │ TURN_RIGHT          │
+│ Center, far away      │ Small       │ FORWARD (fast)      │
+│ Center, getting closer│ Medium      │ SLOW (slow forward) │
+│ Center, very close    │ Large       │ STOP (goal reached) │
+│ Not visible           │ -           │ SEARCH (spin)       │
+└───────────────────────┴─────────────┴─────────────────────┘
+```
+
+### Understanding Serial Monitor Output
+
+When debugging, you'll see messages like these:
+
+```
+[CAM] Detected: ball (87%) at x=120, y=96, w=45, h=42
+      │         │    │        │
+      │         │    │        └── Bounding box (where in image)
+      │         │    └── Confidence score (87% sure it's a ball)
+      │         └── What it detected
+      └── Message from ESP32-CAM
+
+[CAM] Decision: TURN_LEFT (object on left side)
+      └── Why it chose this action
+
+[ROVER] Received: TURN_LEFT
+        └── ESP32 Dev Board got the command
+
+[ROVER] ToF Distance: 15cm
+        └── How far until next obstacle
+```
+
+### Key Parameters You Can Tune
+
+Want to customize your rover's behavior? Here are the important values:
+
+**In ESP32-CAM code (`esp32cam/src/main.cpp`):**
+| Parameter | What it does | Default |
+|-----------|--------------|---------|
+| `CONFIDENCE_THRESHOLD` | Minimum confidence to trust detection | 0.6 (60%) |
+| `LEFT_THRESHOLD` | X position to trigger left turn | ~40% of image |
+| `RIGHT_THRESHOLD` | X position to trigger right turn | ~60% of image |
+
+**In ESP32 Dev Board code (`esp32_dev_board/src/main.cpp`):**
+| Parameter | What it does | Default |
+|-----------|--------------|---------|
+| `MOTOR_SPEED` | How fast motors spin (0-255) | 200 |
+| `TURN_SPEED` | Speed when turning | 150 |
+| `STOP_DISTANCE` | ToF distance to stop (cm) | 10 |
+
+### Quick Reference: Commands
+
+| Command | What the Rover Does |
+|---------|---------------------|
+| `FORWARD` | Both motors forward, full speed |
+| `SLOW` | Both motors forward, reduced speed |
+| `TURN_LEFT` | Right motor forward, left motor back |
+| `TURN_RIGHT` | Left motor forward, right motor back |
+| `SEARCH` | Spin in place looking for object |
+| `STOP` | All motors stop |
 
 ---
 

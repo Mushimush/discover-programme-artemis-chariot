@@ -1,0 +1,8 @@
+build/
+bench
+*.bin
+verifier_only
+dump_cls
+synth_out/
+__pycache__/
+.ei_api_key

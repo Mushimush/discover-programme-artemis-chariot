@@ -35,3 +35,10 @@ test_images/
 
 # Logs
 *.log
+
+# Secrets
+src/ota_secret.h
+bench/.ei_api_key
+data/
+auto/.devices.json
+.venv-label/
