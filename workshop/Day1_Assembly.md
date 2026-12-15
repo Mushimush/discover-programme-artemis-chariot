@@ -109,6 +109,8 @@ Battery (7-12V)
 
 **Why this works:** The L298N has a built-in voltage regulator that converts 7-12V to 5V.
 
+**Route it:** The L298N 5V and GND wires go from the expansion board down between the plates to the L298N. Run the battery wires from the holder down to the L298N's blue terminal. Keep all of them away from the wheels and the motor wires.
+
 ---
 
 ## Step 3: Wire the Motors
@@ -133,6 +135,8 @@ The green terminals have no + or − marks. Doc 4 puts red in the outer screw (n
 
 **Tip:** If a motor spins the wrong way later, just swap its two wires.
 
+**Route it:** Twist each motor's red and black wires together so they stay a pair. Run all four pairs along the underside of the bottom plate to the hole just behind the L298N, and up through it to the green terminals. Hold them flat against the plate with two cable ties, well clear of the wheels.
+
 ---
 
 ## Step 4: Wire the Control Pins
@@ -155,6 +159,8 @@ Now connect the ESP32 to the L298N control inputs:
 
 **Enable pins:** Connect ENA and ENB to any **V** (3.3V) pin. This keeps motors enabled.
 
+**Route it:** Keep the six wires joined as one ribbon: peel a strip of six off the rainbow cable instead of using loose wires. From the pins on the right-hand side of the expansion board, take the ribbon over the right edge of the top plate and down between the plates to the L298N pins. Leave enough slack that it does not pull on the pins.
+
 ---
 
 ## Step 5: Wire the ToF Distance Sensor
@@ -169,6 +175,8 @@ The VL53L0X uses I2C communication (2 wires for data).
 | SCL | GPIO22 (I2C header) |
 
 **Tip:** Your ESP32 Dev Board should have a dedicated I2C header with SDA/SCL labeled.
+
+**Route it:** Plug the four wires on side by side, then run them together over the front edge of the top plate and back across it to the expansion board. Leave a little slack at the sensor: a tight wire pulls on its pins and can break the connection.
 
 ---
 
@@ -185,6 +193,8 @@ The ESP32-CAM sends commands to the ESP32 Dev Board via a serial connection.
 **Important:**
 - ESP32-CAM GPIO14 sends data OUT (TX)
 - ESP32 Dev Board GPIO16 receives data IN (RX)
+
+**Route it:** The camera's soldered wires are too short to reach, so join a jumper wire to each one. Wrap each joint in tape so it cannot pull apart. Run them up past the bracket and back across the top plate, next to the sensor wires.
 
 ---
 
@@ -244,6 +254,13 @@ Before powering on, check each connection:
 
 ### Communication
 - [ ] ESP32-CAM GPIO14 to ESP32 Dev Board GPIO16
+
+### Cable management
+- [ ] Motor wires twisted in pairs and cable-tied flat under the bottom plate
+- [ ] Control wires kept together as one ribbon
+- [ ] Camera wire joints taped so they cannot pull apart
+- [ ] Slack at the distance sensor, so no wire pulls on its pins
+- [ ] No wire hangs below the bottom plate or touches a wheel: spin each wheel by hand to check
 
 ---
 
