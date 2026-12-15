@@ -85,6 +85,9 @@ ol.do{margin:0;padding-left:22px;display:flex;flex-direction:column;gap:8px;font
    <label class="sl" for="ex">Pull apart <input id="ex" type="range" min="0" max="1" step="0.01" value="0"></label>
    <button id="bw" aria-pressed="true">Wires</button>
    <button id="bl" aria-pressed="true">Labels</button>
+   <button id="bt" aria-pressed="true" title="Show or hide the top plate and everything on it">Top deck</button>
+   <button id="bh" aria-pressed="true">Wheels</button>
+   <button id="bu">View from below</button>
    <button id="bs" aria-pressed="false">Spin</button>
    <button id="br">Reset view</button>
   </div>
@@ -184,7 +187,7 @@ const HOME={p:V(300,230,340),t:V(0,75,20)};
 const HOMED=HOME.p.distanceTo(HOME.t);
 cam.position.copy(HOME.p);
 const C=new THREE.OrbitControls(cam,cv);
-C.target.copy(HOME.t);C.enableDamping=true;C.minDistance=90;C.maxDistance=1100;C.maxPolarAngle=PI*.495;C.autoRotateSpeed=1.2;
+C.target.copy(HOME.t);C.enableDamping=true;C.minDistance=90;C.maxDistance=1100;C.maxPolarAngle=PI*.97;C.autoRotateSpeed=1.2;
 
 S.add(new THREE.HemisphereLight(0xffffff,0x8d877c,.8));
 const sun=new THREE.DirectionalLight(0xffffff,1.55);
@@ -202,7 +205,7 @@ function mesh(geo,mat,x,y,z,p){const m=new THREE.Mesh(geo,mat);m.position.set(x|
 const box=(w,h,d,mat,x,y,z,p)=>mesh(new THREE.BoxGeometry(w,h,d),mat,x,y,z,p);
 const cyl=(r,h,mat,x,y,z,p,seg)=>mesh(new THREE.CylinderGeometry(r,r,h,seg||24),mat,x,y,z,p);
 function text(lines,w,h,o={}){
- const k=10,c=document.createElement('canvas');c.width=w*k;c.height=h*k;const g=c.getContext('2d');
+ const k=o.k||10,c=document.createElement('canvas');c.width=w*k;c.height=h*k;const g=c.getContext('2d');
  if(o.bg){g.fillStyle=o.bg;g.fillRect(0,0,c.width,c.height)}
  const L=[].concat(lines),fs=c.height*(o.size||.7)/L.length;
  g.fillStyle=o.fg||'#fff';g.textAlign='center';g.textBaseline='middle';g.font=`${o.wt||800} ${fs}px Archivo, Arial, sans-serif`;
@@ -332,6 +335,8 @@ box(5,5,9,silver(),-21,3.3,36,E); // ON/OFF switch, front right
 box(1.4,.6,1,M(0xff3b30,{emissive:0xff2b20,emissiveIntensity:.6}),10,1.1,30,E); // power light
 const t3=text('S 3.3V GND',10,2.2,{fg:'#ffffff',wt:600});t3.rotation.x=-PI/2;t3.position.set(19.7,.85,-26.5);E.add(t3);
 const t4=text('GND 3.3V S',10,2.2,{fg:'#ffffff',wt:600});t4.rotation.x=-PI/2;t4.position.set(-19.7,.85,-26.5);E.add(t4);
+// printed pin names beside each pin, outside the GND row
+[[LL,-1],[RR,1]].forEach(([names,s])=>names.forEach((n,i)=>{const t=text(n==='GND2'?'GND':n,5.4,2.3,{fg:'#ffffff',wt:700,k:28,size:.8});t.rotation.x=-PI/2;t.position.set(s*26.2,.85,-22.86+i*2.54);E.add(t)}));
 
 const esp=part('esp32',[0,170,0],[-10,132,-25]);
 const B=new THREE.Group();B.position.set(0,EXY,EXZ);esp.add(B);
@@ -379,6 +384,8 @@ for(let k=0;k<4;k++)box(.64,.64,8,gold,-3.81+k*2.54,89.5,125,tf);
 const W=[];
 const wireG=new THREE.Group();S.add(wireG);
 const housM=()=>M(0x151515,{roughness:.5});
+const LL=['3V3','EN','VP','VN','IO34','IO35','IO32','IO33','IO25','IO26','IO27','IO14','IO12','GND','IO13','SD2','SD3','CMD','5V'];
+const RR=['GND','IO23','IO22','TX','RX','IO21','GND2','IO19','IO18','IO5','IO17','IO16','IO4','IO0','IO2','IO15','SD1','SD0','CLK'];
 function wire(a,b,from,to,col,pts,ends,o){
  const curve=new THREE.CatmullRomCurve3(pts.map(p=>V(...p)),false,'catmullrom',.45);
  const m=mesh(new THREE.TubeGeometry(curve,90,.85,7,false),M(col,{roughness:.45,transparent:true,opacity:1}),0,0,0,wireG);
@@ -386,8 +393,6 @@ function wire(a,b,from,to,col,pts,ends,o){
  const hs=(ends||[]).map(([x,y,z,dir])=>dir==='z'?box(2.5,2.5,14,housM(),x,y,z,wireG):box(2.5,14,2.5,housM(),x,y,z,wireG));
  W.push(Object.assign({a,b,from,to,col,mesh:m,hs,curve,fp:null,tp:null,rev:false,step:''},o));
 }
-const LL=['3V3','EN','VP','VN','IO34','IO35','IO32','IO33','IO25','IO26','IO27','IO14','IO12','GND','IO13','SD2','SD3','CMD','5V'];
-const RR=['GND','IO23','IO22','TX','RX','IO21','GND2','IO19','IO18','IO5','IO17','IO16','IO4','IO0','IO2','IO15','SD1','SD0','CLK'];
 const TOP=114+.8+2.5+6+.3;
 // photos: USB at the front, so the 3V3…5V row is on the rover's right (x−) with 5V at the front,
 // and the GND…CLK row is on the left (x+) with CLK at the front
@@ -395,6 +400,8 @@ function ex(n,row){let s=-1,i=LL.indexOf(n);if(i<0){s=1;i=RR.indexOf(n)}return [
 const toPin=(p,h=22)=>[[p[0],p[1]+h,p[2]],[p[0],p[1]+8,p[2]]];
 const pinEnd=p=>[p[0],p[1]+1,p[2],'y'];
 const RED='#d8342c',BLK='#222222';
+// wires reach a pin from beside the board, then cross straight in, so they never lie along a pin row
+const side=(p,ox,h=20)=>[[ox,117,p[2]+7],[ox,124,p[2]+1],[ox+(p[0]>0?-4:4),TOP+h-2,p[2]],[p[0],TOP+h,p[2]]];
 function wires(){
  const hdr={ENB:6.35,IN4:3.81,IN3:1.27,IN2:-1.27,IN1:-3.81,ENA:-6.35};
  const H=n=>[hdr[n],62.8,34];
@@ -427,15 +434,15 @@ function wires(){
  // camera: three soldered wires leave the board's side, go up beside the bracket and over the top plate's front edge;
  // each is joined to a jumper wire (taped joint) lying on the top plate
  const camTX=ex('IO16','S');
- wire('cam','esp32','ESP32-CAM TX (IO14)','ESP32 RX (IO16)','#16a3c4',[[-14.5,66,134],[-21,70,132],[-21,104,131],[-20,113,128],[-17,114,118],[-8,112.6,80],[2,114,46],[camTX[0]-3,140,camTX[2]+14],...toPin(camTX)],[[-8,112.6,80,'z'],pinEnd(camTX)],{fp:'TX',tp:'RX (IO16)',step:'cam',dst:{col:'IO16',row:'S'}});
+ wire('cam','esp32','ESP32-CAM TX (IO14)','ESP32 RX (IO16)','#16a3c4',[[-14.5,66,134],[-21,70,132],[-21,104,131],[-20,113,128],[-17,114,118],[-8,112.6,80],[2,114,46],[32,116,42],...side(camTX,32),[camTX[0],TOP+8,camTX[2]]],[[-8,112.6,80,'z'],pinEnd(camTX)],{fp:'TX',tp:'RX (IO16)',step:'cam',dst:{col:'IO16',row:'S'}});
  [['5V','V',RED,60,0],['GND','G',BLK,54,3]].forEach(([n,row,col,y,o])=>{
   const p=ex(n==='5V'?'5V':'GND',row);
-  wire('cam','expansion',`ESP32-CAM ${n}`,`Expansion board ${n}`,col,[[-14.5,y,134],[-23-o,y+4,132],[-23-o,104,131],[-22-o,113,128],[-20-o,114,118],[-12-o,112.6,80],[-10-o,114,46],[p[0]+2,138,p[2]+12],...toPin(p,16).slice(1)],[[-12-o,112.6,80,'z'],pinEnd(p)],{fp:n,tp:n,rev:true,step:'cam',dst:{box:n,dev:'Board 5V / GND pins'}});
+  wire('cam','expansion',`ESP32-CAM ${n}`,`Expansion board ${n}`,col,[[-14.5,y,134],[-23-o,y+4,132],[-23-o,104,131],[-22-o,113,128],[-20-o,114,118],[-12-o,112.6,80],[-10-o,114,46],[-32-o,116,42],...side(p,-32-o,18),[p[0],TOP+8,p[2]]],[[-12-o,112.6,80,'z'],pinEnd(p)],{fp:n,tp:n,rev:true,step:'cam',dst:{box:n,dev:'Board 5V / GND pins'}});
  });
  // distance sensor: pins out of the back of the bracket, up over the top plate's front edge and back across it
  [['VIN','IO21','V',RED,'3.3 V (V pin of the IO21 column)','3.3 V'],['GND','IO22','G',BLK,'GND (G pin of the IO22 column)','GND'],['SDA','IO21','S','#2ea64a','ESP32 IO21 (S pin)','IO21'],['SCL','IO22','S','#2f6fe0','ESP32 IO22 (S pin)','IO22']].forEach(([n,io,row,col,t,tp],k)=>{
   const x=-3.81+k*2.54,p=ex(io,row);
-  wire('tof','esp32',`Distance sensor ${n}`,t,col,[[x,89.5,121],[x,92,123],[x,101,123.5],[x,105.5,126.3],[x,113,126.3],[x*1.3,114,118],[x*1.6+4,112.2,82],[x+10,114,44],[p[0]-3,140,p[2]+14],...toPin(p)],[[x,89.5,124,'z'],pinEnd(p)],{fp:n,tp,rev:true,step:'tof',dst:{col:io,row}});
+  wire('tof','esp32',`Distance sensor ${n}`,t,col,[[x,89.5,121],[x,92,123],[x,101,123.5],[x,105.5,126.3],[x,113,126.3],[x*1.3,114,118],[x*1.6+4,112.2,82],[x+10,114,44],[34+k*1.6,116,42],...side(p,34+k*1.6,16+k*2.5),[p[0],TOP+8,p[2]]],[[x,89.5,124,'z'],pinEnd(p)],{fp:n,tp,rev:true,step:'tof',dst:{col:io,row}});
  });
 }
 
@@ -567,14 +574,26 @@ function setFocus(ids,ws,view){
   ws.forEach(w=>{
    [[w.fp,.03],[w.tp,.97]].forEach(([txt,t])=>{if(!txt)return;
     const el=document.createElement('div');el.className='pt';el.textContent=txt;el.style.setProperty('--c',w.col);
-    labelsEl.appendChild(el);tags.push({el,pos:()=>w.curve.getPoint(t),wire:true});
+    labelsEl.appendChild(el);tags.push({el,pos:()=>w.curve.getPoint(t),wire:true,w});
    });
   });
  }
  demo.tof.visible=ids.includes('tof');demo.cam.visible=ids.includes('cam');
  if(demo.tof.visible)addTag('Obstacle 21 cm away. The pulse gets there and back in about 1.4 billionths of a second.',V(0,140,343));
  if(demo.cam.visible)addTag('The camera sees roughly 60–70° wide, depending on the lens.',V(0,170,400));
+ if(!all&&hid.top&&ids.some(id=>TOPP.includes(id))){hid.top=false;$('#bt').setAttribute('aria-pressed',true)}
+ layers();
  fly(view);
+}
+/* layers: hide the top deck or the wheels to see the motor wiring underneath */
+const TOPP=['battery','expansion','esp32'],hid={top:false,wheels:false};
+const partOff=id=>hid.top&&TOPP.includes(id)||hid.wheels&&id==='wheels';
+function shown(o){for(;o;o=o.parent)if(!o.visible)return false;return true}
+function layers(){
+ parts.chassis.groups[1].g.visible=!hid.top;
+ Object.keys(parts).forEach(id=>{if(id!=='chassis')parts[id].groups.forEach(({g})=>g.visible=!partOff(id))});
+ W.forEach(w=>{const off=[w.a,w.b].some(partOff);w.mesh.visible=!off;if(off)w.hs.forEach(h=>h.visible=false);else w.hs.forEach(h=>h.visible=focus.all||focus.wires.has(w))});
+ Object.entries(lbs).forEach(([k,b])=>b.style.display=partOff(k)?'none':'');
 }
 function addTag(t,p){const el=document.createElement('div');el.className='pt big';el.textContent=t;labelsEl.appendChild(el);tags.push({el,pos:()=>p})}
 const VIEWS={rover:null,tof:{t:[0,95,220],d:560},cam:{t:[0,70,230],d:600},motors:{t:[0,40,0],d:430},wheels:{t:[0,40,0],d:430},chassis:{t:[0,80,0],d:470},battery:{t:[0,120,-74],d:300},driver:{t:[0,60,15],d:300},expansion:{t:[0,122,-5],d:300},esp32:{t:[0,122,-5],d:300}};
@@ -595,7 +614,7 @@ function hit(e){
  const r=cv.getBoundingClientRect();mp.set((e.clientX-r.left)/r.width*2-1,-(e.clientY-r.top)/r.height*2+1);
  ray.setFromCamera(mp,cam);
  const ws=showW&&exV<.02?W.filter(w=>focus.all||focus.wires.has(w)).map(w=>w.mesh):[];
- const h=ray.intersectObjects(pickables.concat(ws),false)[0];if(!h)return null;
+ const h=ray.intersectObjects(pickables.concat(ws).filter(shown),false)[0];if(!h)return null;
  if(h.object.userData.wire!==undefined)return {wire:W[h.object.userData.wire]};
  let o=h.object;while(o&&o.userData.id===undefined)o=o.parent;return o?{id:o.userData.id}:null;
 }
@@ -619,6 +638,9 @@ cv.addEventListener('pointerleave',()=>tip.style.display='none');
 const tog=(b,f)=>b.addEventListener('click',()=>{const v=b.getAttribute('aria-pressed')!=='true';b.setAttribute('aria-pressed',v);f(v)});
 $('#ex').addEventListener('input',e=>exT=+e.target.value);
 tog($('#bw'),v=>showW=v);
+tog($('#bt'),v=>{hid.top=!v;layers()});
+tog($('#bh'),v=>{hid.wheels=!v;layers()});
+$('#bu').addEventListener('click',()=>{fl.t=null;C.target.set(0,40,0);cam.position.set(0,-330,170)});
 tog($('#bl'),v=>{showL=v;labelsEl.style.display=v?'':'none'});
 tog($('#bs'),v=>C.autoRotate=v);
 $('#br').addEventListener('click',()=>{cam.position.copy(HOME.p);C.target.copy(HOME.t);fl.t=null;exT=exV=prevEx=0;$('#ex').value=0;select('rover')});
@@ -648,7 +670,7 @@ function frame(){
  // flow dots
  let di=0;
  if(wv&&!focus.all&&!calm){
-  for(const w of focus.wires){for(let j=0;j<3&&di<demo.dots.length;j++){
+  for(const w of focus.wires){if(!w.mesh.visible)continue;for(let j=0;j<3&&di<demo.dots.length;j++){
    let u=(t*.28+j/3)%1;if(w.rev)u=1-u;
    const d=demo.dots[di++];d.position.copy(w.curve.getPointAt(u));d.material.color.set(w.col===BLK?'#9a9a9a':w.col);d.visible=true;
   }}
@@ -666,7 +688,7 @@ function frame(){
   const proj=p=>{tmp.copy(p).project(cam);return tmp.z>1?null:[(tmp.x*.5+.5)*w,(-tmp.y*.5+.5)*h]};
   for(const id in lbs){const b=lbs[id];if(b.hidden)continue;const s=proj(anchorNow(id));if(!s){b.style.visibility='hidden';continue}b.style.visibility='';place(b,s[0],s[1],placed)}
   const tv=exV<.02;
-  tags.map(g=>({g,s:tv&&(!g.wire||wv)?proj(g.pos()):null})).sort((a,b)=>(b.s?b.s[1]:0)-(a.s?a.s[1]:0)).forEach(({g,s})=>{
+  tags.map(g=>({g,s:tv&&(!g.wire||wv&&g.w.mesh.visible)?proj(g.pos()):null})).sort((a,b)=>(b.s?b.s[1]:0)-(a.s?a.s[1]:0)).forEach(({g,s})=>{
    if(!s){g.el.style.visibility='hidden';return}g.el.style.visibility='';place(g.el,s[0],s[1],placed);
   });
  }
