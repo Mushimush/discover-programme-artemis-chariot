@@ -126,6 +126,7 @@ const STEPS=[
    'Right motors → MOTOA: the same, red into the outer screw and black into the inner screw.',
    'Tug each wire gently. It should not come out.'],
   why:'The two motors on each side share one terminal pair, so they always turn together.',
+  route:'Twist each motor’s red and black wires together so they stay a pair. Run all four pairs along the underside of the bottom plate to the hole just behind the L298N, and up through it to the green terminals. Hold them flat against the plate with two cable ties, well clear of the wheels.',
   check:'The terminals have no + or − marks, so red outer and black inner is just a rule to keep both sides the same. If a wheel turns the wrong way when you test it later, swap that motor’s red and black wires.'},
  {k:'control',title:'Control wires',parts:['driver','expansion','esp32'],
   do:['Take six female-to-female jumper wires.',
@@ -133,6 +134,7 @@ const STEPS=[
    'IN3 → S pin of io33. IN4 → S pin of io32.',
    'ENA → V pin of the io26 column. ENB → V pin of io27. Any free V pin works: they are all 3.3 V.'],
   why:'IN1 and IN2 choose the direction of the right motors, IN3 and IN4 the left. ENA and ENB on 3.3 V keep both sides switched on.',
+  route:'Keep the six wires joined as one ribbon: peel a strip of six off the rainbow cable instead of using loose wires. From the pins on the right-hand side of the expansion board, take the ribbon over the right edge of the top plate and down between the plates to the L298N pins. Leave enough slack that it does not pull on the pins.',
   check:'The pin must match the code: right forward io13, right back io14, left forward io33, left back io32.'},
  {k:'power',title:'5 V to the expansion board',parts:['driver','expansion'],
   do:['On the L298N’s blue screw terminal, find 5V and GND. Make sure the small 5V-EN jumper is on: without it, the 5V terminal gives no power.',
@@ -140,6 +142,7 @@ const STEPS=[
    'Black wire: L298N GND → a GND pin on the expansion board.',
    'Leave room in the L298N GND terminal: the battery’s black wire goes there too in the last step.'],
   why:'The L298N turns battery voltage into 5 V for the boards. The shared GND gives every board the same 0 V, so signals between them make sense.',
+  route:'These two wires go from the expansion board down between the plates to the L298N. Keep them away from the wheels and from the motor wires.',
   check:'Red always goes to 5V. Never connect the battery to the expansion board directly.'},
  {k:'tof',title:'Distance sensor',parts:['tof','expansion','esp32'],
   do:['Take four female-to-female jumper wires.',
@@ -147,16 +150,20 @@ const STEPS=[
    'SDA → S pin of io21. SCL → S pin of io22.',
    'Leave INT and SHUT empty.'],
   why:'VIN and GND power the sensor. SDA carries the data and SCL is the clock that keeps time.',
+  route:'Plug the four wires on side by side, then run them together over the front edge of the top plate and back across it to the expansion board. Leave a little slack at the sensor: a tight wire pulls on its pins and can break the connection.',
   check:'If the Serial Monitor later shows “ToF sensor NOT detected”, check VIN and GND first, then that SDA and SCL are not swapped.'},
  {k:'cam',title:'Camera',parts:['cam','expansion','esp32'],
   do:['The camera already has three wires soldered on: 5V, GND and TX (IO14).',
    '5V → a 5V pin on the expansion board’s power header. GND → a GND pin.',
    'TX → S pin of the io16 column (the ESP32’s RX).'],
   why:'The camera sends drive commands out of TX. The ESP32 listens on RX (io16).',
+  route:'The camera’s soldered wires are too short to reach, so join a jumper wire to each one. Wrap each joint in tape so it cannot pull apart. Run them up past the bracket and back across the top plate, next to the sensor wires.',
   check:'TX goes to RX. If the rover ignores the camera, check this wire first.'},
  {k:'battery',title:'Battery: always last',parts:['battery','driver'],
   do:['Before connecting, check every step again against the pin maps.',
    'Make sure no bare wire ends touch each other.',
+   'Check that no wire hangs below the bottom plate or touches a wheel. Spin each wheel by hand to be sure.',
+   'Run the battery wires from the holder down to the L298N’s blue terminal, away from the wheels.',
    'Battery red → VMS on the L298N’s blue terminal. Battery black → GND (next to the 5 V step’s black wire).',
    'Switch on. A small power light on the boards should come on. If anything smells hot, unplug the battery at once.'],
   why:'The battery is the only power for the motors, so it goes in last, when nothing can short.',
@@ -221,13 +228,13 @@ const silver=()=>M(0xc8ccd0,{metalness:.85,roughness:.3});
 
 function build(){
 /* ---------- chassis ---------- */
-function plate(y,g){
+function plate(y,g,extra){
  const s=new THREE.Shape();
  s.moveTo(-75,-36);s.lineTo(-75,36);s.lineTo(-55,36);s.lineTo(-55,100);s.quadraticCurveTo(0,150,55,100);
  s.lineTo(55,36);s.lineTo(75,36);s.lineTo(75,-36);s.lineTo(55,-36);s.lineTo(55,-100);s.quadraticCurveTo(0,-150,-55,-100);s.lineTo(-55,-36);s.closePath();
  const hole=(x,z,r)=>{const p=new THREE.Path();p.absarc(x,-z,r,0,PI*2,true);s.holes.push(p)};
- const slot=(x,z,w,d)=>{const p=new THREE.Path();p.moveTo(x-w/2,-z-d/2);p.lineTo(x-w/2,-z+d/2);p.lineTo(x+w/2,-z+d/2);p.lineTo(x+w/2,-z-d/2);p.closePath();s.holes.push(p)};
- slot(0,58,30,14);slot(0,-58,30,14);
+ hole(0,58,11);hole(0,-58,11);
+ (extra||[]).forEach(([x,z,r])=>hole(x,z,r));
  [[40,10],[-40,10],[40,-10],[-40,-10]].forEach(([x,z])=>hole(x,z,5));
  [[43,100],[-43,100],[43,-100],[-43,-100],[66,0],[-66,0]].forEach(([x,z])=>hole(x,z,2.2));
  const geo=new THREE.ExtrudeGeometry(s,{depth:3,bevelEnabled:false,curveSegments:24});geo.rotateX(-PI/2);
@@ -236,7 +243,9 @@ function plate(y,g){
  e.position.y=y;g.add(e);
 }
 const base=part('chassis',[0,0,0],[64,48,-80]);
-plate(45,base);
+plate(45,base,[[0,-16,6]]);   // the motor wires come up through the hole behind the L298N
+// two cable ties hold the motor wires flat under the bottom plate
+[0,-11].forEach(z=>box(60,1.2,3.2,M(0x161616,{roughness:.6}),0,41.6,z,base));
 const deck=part('chassis',[0,90,0]);
 plate(108,deck);
 [[43,100],[-43,100],[43,-100],[-43,-100],[66,0],[-66,0]].forEach(([x,z])=>{
@@ -411,21 +420,22 @@ function wires(){
   [['outer',RED,sx*16,0],['inner',BLK,sx*10,1]].forEach(([sg,col,tx,j])=>{
    const d=(j?2:-2)*sx;
    wire('motors','driver',`${side} ${pos} motor ${j?'black':'red'} wire`,`L298N MOTO${mot}, ${sg} screw`,col,
-    [[sx*42+d,36,sz*5],[sx*40+d,41,sz*9],[sx*40+d,52,sz*10],[sx*34+d,68,sz*6-6],[tx,68,-15+j],[tx,62,-12],[tx,56,-8]],null,
+    [[sx*42+d,36,sz*5],[sx*34+d,42.4,sz*2.5],[sx*18+d,43.2,sz-3],[sx*5+d*.6,43.2,-14],[sx*2+d*.5,46.5,-16],[sx*2+d*.5,51,-15],[tx,58,-11],[tx,56,-8]],null,
     {tp:sz>0?`MOTO${mot} ${sg}`:null,rev:true,step:'motors',fl:`${side} ${pos} ${j?'black':'red'}`,dst:{box:`MOTO${mot} ${sg}`,dev:'L298N green terminals'}});
   });
  }
- // camera: three soldered wires leave the board's side, pass behind the bracket and up through the top plate's front slot
+ // camera: three soldered wires leave the board's side, go up beside the bracket and over the top plate's front edge;
+ // each is joined to a jumper wire (taped joint) lying on the top plate
  const camTX=ex('IO16','S');
- wire('cam','esp32','ESP32-CAM TX (IO14)','ESP32 RX (IO16)','#16a3c4',[[-14.5,66,134],[-20,68,131],[-20,72,121],[-6,96,80],[2,108,58],[6,118,46],[camTX[0]-3,140,camTX[2]+14],...toPin(camTX)],[pinEnd(camTX)],{fp:'TX',tp:'RX (IO16)',step:'cam',dst:{col:'IO16',row:'S'}});
+ wire('cam','esp32','ESP32-CAM TX (IO14)','ESP32 RX (IO16)','#16a3c4',[[-14.5,66,134],[-21,70,132],[-21,104,131],[-20,113,128],[-17,114,118],[-8,112.6,80],[2,114,46],[camTX[0]-3,140,camTX[2]+14],...toPin(camTX)],[[-8,112.6,80,'z'],pinEnd(camTX)],{fp:'TX',tp:'RX (IO16)',step:'cam',dst:{col:'IO16',row:'S'}});
  [['5V','V',RED,60,0],['GND','G',BLK,54,3]].forEach(([n,row,col,y,o])=>{
   const p=ex(n==='5V'?'5V':'GND',row);
-  wire('cam','expansion',`ESP32-CAM ${n}`,`Expansion board ${n}`,col,[[-14.5,y,134],[-20-o,y+2,131],[-20-o,y+6,121],[-10-o,96,80],[-6-o,108,58],[-10-o,118,46],[p[0]+2,138,p[2]+12],...toPin(p,16).slice(1)],[pinEnd(p)],{fp:n,tp:n,rev:true,step:'cam',dst:{box:n,dev:'Board 5V / GND pins'}});
+  wire('cam','expansion',`ESP32-CAM ${n}`,`Expansion board ${n}`,col,[[-14.5,y,134],[-23-o,y+4,132],[-23-o,104,131],[-22-o,113,128],[-20-o,114,118],[-12-o,112.6,80],[-10-o,114,46],[p[0]+2,138,p[2]+12],...toPin(p,16).slice(1)],[[-12-o,112.6,80,'z'],pinEnd(p)],{fp:n,tp:n,rev:true,step:'cam',dst:{box:n,dev:'Board 5V / GND pins'}});
  });
- // distance sensor: pins out of the back of the bracket, up through the same slot
+ // distance sensor: pins out of the back of the bracket, up over the top plate's front edge and back across it
  [['VIN','IO21','V',RED,'3.3 V (V pin of the IO21 column)','3.3 V'],['GND','IO22','G',BLK,'GND (G pin of the IO22 column)','GND'],['SDA','IO21','S','#2ea64a','ESP32 IO21 (S pin)','IO21'],['SCL','IO22','S','#2f6fe0','ESP32 IO22 (S pin)','IO22']].forEach(([n,io,row,col,t,tp],k)=>{
   const x=-3.81+k*2.54,p=ex(io,row);
-  wire('tof','esp32',`Distance sensor ${n}`,t,col,[[x,89.5,121],[x,92,114],[x*1.6+4,101,82],[x*1.6+6,108,58],[x+10,118,44],[p[0]-3,140,p[2]+14],...toPin(p)],[[x,89.5,124,'z'],pinEnd(p)],{fp:n,tp,rev:true,step:'tof',dst:{col:io,row}});
+  wire('tof','esp32',`Distance sensor ${n}`,t,col,[[x,89.5,121],[x,92,123],[x,101,123.5],[x,105.5,126.3],[x,113,126.3],[x*1.3,114,118],[x*1.6+4,112.2,82],[x+10,114,44],[p[0]-3,140,p[2]+14],...toPin(p)],[[x,89.5,124,'z'],pinEnd(p)],{fp:n,tp,rev:true,step:'tof',dst:{col:io,row}});
  });
 }
 
@@ -473,7 +483,7 @@ function drawInfo(){
  let h='';
  if(mode==='steps'){
   const s=STEPS[step],ws=W.filter(w=>w.step===s.k);
-  h=`<p class="small">Step ${step+1} of ${STEPS.length}</p><h2>${esc(s.title)}</h2><ol class="do">${s.do.map(d=>`<li>${esc(d)}</li>`).join('')}</ol><p class="small">Why: ${esc(s.why)}</p>
+  h=`<p class="small">Step ${step+1} of ${STEPS.length}</p><h2>${esc(s.title)}</h2><ol class="do">${s.do.map(d=>`<li>${esc(d)}</li>`).join('')}</ol><p class="small">Why: ${esc(s.why)}</p>${s.route?`<div><h3>Route it</h3><p>${esc(s.route)}</p></div>`:''}
   ${pinMap(ws)}
   <div class="box acc"><h3>Check it</h3>${esc(s.check)}</div>
   <p class="small">Moving dots show which way power or signals travel.</p>
