@@ -44,6 +44,11 @@ h2{font-size:26px;line-height:1.1;margin:0;font-weight:800}
 .what{font-size:18px;line-height:1.4;margin:6px 0 0;font-weight:600}
 .small{margin:0;font-size:14px;color:var(--mute)}
 #info p{margin:0}
+.wcard{border:2px solid var(--acc);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:8px;background:var(--card)}
+.wh{display:flex;justify-content:space-between;align-items:center}.x{min-height:36px;width:36px;padding:0;font-size:20px;line-height:1}
+.wn{display:grid;grid-template-columns:1fr auto 1fr;gap:8px;align-items:center;text-align:center}.wn button{min-height:40px}
+.lk{min-height:0;padding:0;border:0;background:none;color:inherit;text-decoration:underline;font:inherit;cursor:pointer}
+.pm .pr{cursor:pointer}.pm .hl{fill:var(--acc);opacity:0}.pm .pr:hover .hl{opacity:.25}.pm .pr:focus{outline:none}.pm .pr:focus-visible .hl{opacity:.5}
 .wend{display:grid;grid-template-columns:14px minmax(0,1fr);gap:10px;align-items:start}.wend .sw{height:44px;margin-top:4px}
 h3{font-size:15px;margin:0 0 6px;color:var(--mute);font-weight:600}
 .cx{display:grid;grid-template-columns:14px minmax(0,1fr);gap:4px 10px;align-items:center;padding:7px 0;border-top:1px solid var(--line);font-size:15px}
@@ -491,21 +496,22 @@ function drawList(){
 }
 function drawInfo(){
  let h='';
+ let card='';
  if(selW){
-  const w=selW,st=STEPS.findIndex(s=>s.k===w.step),S1=STEPS[st];
-  h=`<p class="small">Wire</p><div class="wend"><span class="sw" style="background:${w.col}"></span><div><h3>Starts at</h3><p><b>${esc(w.from)}</b><br><span class="small">${esc(INFO[w.a].name)}</span></p></div></div>
-  <div class="wend"><span class="sw" style="background:${w.col}"></span><div><h3>Ends at</h3><p><b>${esc(w.to)}</b><br><span class="small">${esc(INFO[w.b].name)}</span></p></div></div>
-  ${pinMap([w])}
-  ${S1?`<p class="small">Fitted in step ${st+1}: ${esc(S1.title)}.</p>${S1.route?`<div><h3>Route it</h3><p>${esc(S1.route)}</p></div>`:''}`:''}
-  <div class="nav"><button id="wb">Show the whole rover</button>${S1?`<button id="ws" class="go">Go to step ${st+1}</button>`:''}</div>`;
-  $('#info').innerHTML=h;$('#wb').onclick=()=>select('rover');if(S1)$('#ws').onclick=()=>goStep(st);return;
+  const w=selW,st=STEPS.findIndex(s=>s.k===w.step),S1=STEPS[st],L=ctx.ws,k=L.indexOf(w);
+  card=`<div class="wcard" style="--c:${w.col}"><div class="wh"><h3>Selected wire</h3><button id="wx" class="x" aria-label="Clear the selected wire">×</button></div>
+  <div class="wend"><span class="sw" style="background:${w.col}"></span><div><p class="small">Starts at</p><p><b>${esc(w.from)}</b><br><span class="small">${esc(INFO[w.a].name)}</span></p></div></div>
+  <div class="wend"><span class="sw" style="background:${w.col}"></span><div><p class="small">Ends at</p><p><b>${esc(w.to)}</b><br><span class="small">${esc(INFO[w.b].name)}</span></p></div></div>
+  ${sel==='rover'&&mode==='parts'?pinMap([w]):''}
+  ${mode!=='steps'&&S1?`<p class="small">Fitted in step ${st+1}: ${esc(S1.title)}. <button id="ws" class="lk">Go to step ${st+1}</button></p>`:''}
+  <div class="wn"><button id="wp" aria-label="Previous wire">‹ Previous</button><span class="small">${k+1} of ${L.length}</span><button id="wf" aria-label="Next wire">Next ›</button></div></div>`;
  }
  if(mode==='steps'){
   const s=STEPS[step],ws=W.filter(w=>w.step===s.k);
   h=`<p class="small">Step ${step+1} of ${STEPS.length}</p><h2>${esc(s.title)}</h2><ol class="do">${s.do.map(d=>`<li>${esc(d)}</li>`).join('')}</ol><p class="small">Why: ${esc(s.why)}</p>${s.route?`<div><h3>Route it</h3><p>${esc(s.route)}</p></div>`:''}
   ${pinMap(ws)}
   <div class="box acc"><h3>Check it</h3>${esc(s.check)}</div>
-  <p class="small">Moving dots show which way power or signals travel.</p>
+  <p class="small">Moving dots show which way power or signals travel. Click a wire, or a row in the map, to pick it out.</p>
   <div class="nav"><button id="pv" ${step?'':'disabled'}>Back</button><button id="nx" class="go">${step<STEPS.length-1?'Next step':'Start again'}</button></div>`;
  }else{
   const I=INFO[sel];
@@ -515,14 +521,17 @@ function drawInfo(){
    <div><h3>Power and signals</h3><div class="cx"><span class="sw" style="background:${RED}"></span><span>Battery 7.4–8.4 V → motor driver → motors</span></div>
    <div class="cx"><span class="sw" style="background:${RED}"></span><span>Motor driver 5 V → expansion board → ESP32 and camera</span></div>
    <div class="cx"><span class="sw" style="background:#16a3c4"></span><span>Camera TX → ESP32 RX (IO16): drive commands</span></div></div>
-   <div class="box acc">Click a part to isolate it, or press <b>Wire it step by step</b> to follow the build in order.</div>`;
+   <div class="box acc">Click a part to isolate it, click a wire to see where it starts and ends, or press <b>Wire it step by step</b> to follow the build in order.</div>`;
   }else{
    const ws=wiresFor(sel);
    if(ws.length)h+=pinMap(ws)+`<details><summary>All ${ws.length} connections as a list</summary>${ws.map(row).join('')}</details>`;
    if(I.check)h+=`<div class="box acc"><h3>Check it</h3>${esc(I.check)}</div>`;
   }
  }
- $('#info').innerHTML=h;
+ $('#info').innerHTML=card+h;
+ if(selW){const L=ctx.ws,k=L.indexOf(selW),st=STEPS.findIndex(s=>s.k===selW.step);
+  $('#wx').onclick=unpick;$('#wp').onclick=()=>pickWire(L[(k-1+L.length)%L.length]);$('#wf').onclick=()=>pickWire(L[(k+1)%L.length]);
+  if($('#ws'))$('#ws').onclick=()=>goStep(st)}
  if(mode==='steps'){$('#pv').onclick=()=>goStep(step-1);$('#nx').onclick=()=>goStep((step+1)%STEPS.length)}
 }
 
@@ -548,12 +557,14 @@ function pinMap(ws){
  groups.forEach(G=>{
   if(!one){g+=`<text x="${lx}" y="${y+18}" class="gh">${esc(INFO[G.a].name)}</text>`;y+=GH}
   G.ws.forEach(w=>{const c=w.col===BLK?'currentColor':w.col,cy=y+13,x1=lx+lw;
+   g+=`<g class="pr" data-w="${W.indexOf(w)}" tabindex="0" role="button" aria-label="${esc(w.from+' to '+w.to)}"><rect x="0" y="${y-3}" width="${Wd}" height="32" rx="7" class="hl"${w===selW?' style="opacity:.4"':''}/>`;
    g+=`<rect x="${lx}" y="${y}" width="${lw}" height="26" rx="5" fill="none" stroke="currentColor"/><rect x="${lx}" y="${y}" width="6" height="26" rx="2" fill="${w.col}" stroke="currentColor" stroke-width=".5"/><text x="${lx+12}" y="${y+18}" class="lbl">${esc(left(w))}</text>`;
    g+=`<line x1="${x1}" y1="${cy}" x2="${rx-10}" y2="${cy}" stroke="${c}" stroke-width="3"/><path d="M${rx-12} ${cy-5} L${rx-4} ${cy} L${rx-12} ${cy+5}Z" fill="${c}"/>`;
    if(w.dst.col){
     g+=`<rect x="${rx-2}" y="${y}" width="154" height="26" rx="6" fill="currentColor" opacity=".06"/><text x="${rx+4}" y="${y+19}" class="col">${esc(w.dst.col.toLowerCase())}</text>`;
     ['S','V','G'].forEach((r,i)=>g+=r===w.dst.row?`<circle cx="${px(i)}" cy="${cy}" r="8.5" fill="${w.col}" stroke="currentColor" stroke-width="2"/>`:`<circle cx="${px(i)}" cy="${cy}" r="4.5" fill="none" stroke="currentColor" opacity=".35" stroke-width="1.5"/>`);
    }else g+=`<rect x="${rx-2}" y="${y}" width="154" height="26" rx="5" fill="none" stroke="currentColor"/><text x="${rx+8}" y="${y+18}" class="lbl">${esc(boxLbl(w))}</text>`;
+   g+='</g>';
    y+=RH;
   });
   if(!one)y+=6;
@@ -565,7 +576,7 @@ function pinMap(ws){
 /* focus: fade everything not involved */
 function setFocus(ids,ws,view){
  const all=ids.includes('rover');
- const near=new Set();ws.forEach(w=>{near.add(w.a);near.add(w.b)});
+const near=new Set();(selW?[selW]:ws).forEach(w=>{near.add(w.a);near.add(w.b)});
  if(near.has('esp32'))near.add('expansion');
  focus={ids,wires:new Set(ws),all};
  Object.entries(parts).forEach(([pid,P])=>{
@@ -578,12 +589,12 @@ function setFocus(ids,ws,view){
    m.needsUpdate=true;
   }));
  });
- W.forEach(w=>{const on=all||focus.wires.has(w);w.mesh.material.emissive.set(w===selW?w.col:0);w.mesh.material.emissiveIntensity=.45;w.mesh.material.opacity=on?1:.05;w.mesh.material.depthWrite=on;w.hs.forEach(h=>h.visible=on)});
+ W.forEach(w=>{const on=all||focus.wires.has(w);w.mesh.material.emissive.set(w===selW?w.col:0);w.mesh.material.emissiveIntensity=.45;w.mesh.material.opacity=on?(selW&&w!==selW?.22:1):.05;w.mesh.material.depthWrite=on&&(!selW||w===selW);w.hs.forEach(h=>h.visible=on)});
  Object.entries(lbs).forEach(([k,b])=>{b.classList.toggle('on',!all&&ids.includes(k));b.hidden=!all&&!ids.includes(k)});
  // pin tags
  tags.forEach(t=>t.el.remove());tags.length=0;
  if(!all){
-  ws.forEach(w=>{
+  (selW?[selW]:ws).forEach(w=>{
    [[w.fp||(w===selW?w.fl||INFO[w.a].name:''),.03],[w.tp||(w===selW?INFO[w.b].name:''),.97]].forEach(([txt,t])=>{if(!txt)return;
     const el=document.createElement('div');el.className='pt';el.textContent=txt;el.style.setProperty('--c',w.col);
     labelsEl.appendChild(el);tags.push({el,pos:()=>w.curve.getPoint(t),wire:true,w});
@@ -614,19 +625,33 @@ function addTag(t,p){const el=document.createElement('div');el.className='pt big
 const VIEWS={rover:null,tof:{t:[0,95,220],d:560},cam:{t:[0,70,230],d:600},motors:{t:[0,40,0],d:430},wheels:{t:[0,40,0],d:430},chassis:{t:[0,80,0],d:470},battery:{t:[0,120,-74],d:300},driver:{t:[0,60,15],d:300},expansion:{t:[0,122,-5],d:300},esp32:{t:[0,122,-5],d:300}};
 const fl={t:null,d:null};
 function fly(v){if(!v){fl.t=HOME.t.clone();fl.d=HOMED;return}fl.t=V(...v.t);fl.d=v.d}
-function select(id){selW=null;mode='parts';sel=id;drawList();drawInfo();setFocus([id],id==='rover'?[]:wiresFor(id),VIEWS[id])}
+function select(id){selW=null;mode='parts';sel=id;ctx={ids:[id],ws:id==='rover'?W:wiresFor(id)};drawList();drawInfo();setFocus([id],id==='rover'?[]:wiresFor(id),VIEWS[id])}
 const SVIEW={battery:{t:[-20,90,-40],d:380},motors:{t:[0,45,0],d:420},power:{t:[-25,90,0],d:420},control:{t:[-25,95,15],d:420},cam:{t:[0,95,70],d:440},tof:{t:[0,100,70],d:440}};
-function goStep(i){selW=null;mode='steps';step=i;const s=STEPS[i];drawList();drawInfo();setFocus(s.parts,W.filter(w=>w.step===s.k),SVIEW[s.k])}
+function goStep(i){selW=null;mode='steps';step=i;const s=STEPS[i];ctx={ids:s.parts,ws:W.filter(w=>w.step===s.k)};drawList();drawInfo();setFocus(s.parts,W.filter(w=>w.step===s.k),SVIEW[s.k])}
 function pickPart(id){select(id)}
 // clicking a wire lights it up and names both ends; the camera stays where it is
-function pickWire(w){
- selW=w;mode='parts';sel=null;drawList();drawInfo();
- const b=new THREE.Box3().setFromPoints(w.curve.getPoints(40)),c=b.getCenter(V()),n=b.getSize(V()).length();
- setFocus([w.a,w.b],[w],{t:[c.x,c.y,c.z],d:Math.min(800,Math.max(300,n*2.8))});
+let ctx={ids:['rover'],ws:[]};
+// a picked wire is highlighted inside the current view (whole rover, a part or a step):
+// the other wires stay clickable, and Previous/Next walk through them
+function applySel(){
+ if(ctx.ids.includes('rover'))setFocus(selW?[selW.a,selW.b]:['rover'],selW?W:[],false);
+ else setFocus(ctx.ids,ctx.ws,false);
 }
+function pickWire(w){
+ if(w===selW)return unpick();
+ selW=w;drawInfo();applySel();
+ // keep the wire card in sight in the side panel (scrolls the panel only, never the page)
+ const A=$('aside'),cd=$('.wcard');if(A.scrollHeight>A.clientHeight){const d=cd.getBoundingClientRect().top-A.getBoundingClientRect().top;if(d<0||d>A.clientHeight*.6)A.scrollTop+=d-12}
+ // move the camera only if an end of the wire is off screen
+ const off=[0,1].some(t=>{const p=w.curve.getPoint(t).project(cam);return p.z>1||Math.abs(p.x)>.88||Math.abs(p.y)>.85});
+ if(off){const b=new THREE.Box3().setFromPoints(w.curve.getPoints(40)),c=b.getCenter(V()),n=b.getSize(V()).length();fly({t:[c.x,c.y,c.z],d:Math.min(800,Math.max(300,n*2.8))})}
+}
+function unpick(){selW=null;drawInfo();applySel()}
+$('#info').addEventListener('click',e=>{const r=e.target.closest('.pr');if(r)pickWire(W[+r.dataset.w])});
+$('#info').addEventListener('keydown',e=>{const r=e.target.closest('.pr');if(r&&(e.key==='Enter'||e.key===' ')){e.preventDefault();pickWire(W[+r.dataset.w])}});
 $('#tp').addEventListener('click',()=>select('rover'));
 $('#tw').addEventListener('click',()=>goStep(0));
-addEventListener('keydown',e=>{if(mode!=='steps'||e.target.matches('input'))return;if(e.key==='ArrowRight')goStep((step+1)%STEPS.length);if(e.key==='ArrowLeft'&&step)goStep(step-1)});
+addEventListener('keydown',e=>{if(e.key==='Escape'&&selW){unpick();return}if(mode!=='steps'||e.target.matches('input'))return;if(e.key==='ArrowRight')goStep((step+1)%STEPS.length);if(e.key==='ArrowLeft'&&step)goStep(step-1)});
 
 /* picking */
 const ray=new THREE.Raycaster(),mp=new THREE.Vector2();
@@ -643,7 +668,7 @@ let down=null;
 cv.addEventListener('pointerdown',e=>{down=[e.clientX,e.clientY]});
 cv.addEventListener('pointerup',e=>{
  if(!down||Math.hypot(e.clientX-down[0],e.clientY-down[1])>5)return;
- const h=hit(e);if(h&&h.wire)return pickWire(h.wire);select(h?h.id:'rover');
+ const h=hit(e);if(h&&h.wire)return pickWire(h.wire);if(mode==='steps'||!h&&selW){if(selW)unpick();return}select(h?h.id:'rover');
 });
 cv.addEventListener('pointermove',e=>{
  if(e.buttons){tip.style.display='none';return}
@@ -691,7 +716,7 @@ function frame(){
  // flow dots
  let di=0;
  if(wv&&!focus.all&&!calm){
-  for(const w of focus.wires){if(!w.mesh.visible)continue;for(let j=0;j<3&&di<demo.dots.length;j++){
+  for(const w of (selW?[selW]:focus.wires)){if(!w.mesh.visible)continue;for(let j=0;j<3&&di<demo.dots.length;j++){
    let u=(t*.28+j/3)%1;if(w.rev)u=1-u;
    const d=demo.dots[di++];d.position.copy(w.curve.getPointAt(u));d.material.color.set(w.col===BLK?'#9a9a9a':w.col);d.visible=true;
   }}
