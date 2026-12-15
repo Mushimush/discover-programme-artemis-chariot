@@ -44,6 +44,7 @@ h2{font-size:26px;line-height:1.1;margin:0;font-weight:800}
 .what{font-size:18px;line-height:1.4;margin:6px 0 0;font-weight:600}
 .small{margin:0;font-size:14px;color:var(--mute)}
 #info p{margin:0}
+.wend{display:grid;grid-template-columns:14px minmax(0,1fr);gap:10px;align-items:start}.wend .sw{height:44px;margin-top:4px}
 h3{font-size:15px;margin:0 0 6px;color:var(--mute);font-weight:600}
 .cx{display:grid;grid-template-columns:14px minmax(0,1fr);gap:4px 10px;align-items:center;padding:7px 0;border-top:1px solid var(--line);font-size:15px}
 .sw{width:14px;height:14px;border-radius:4px;border:1px solid rgb(0 0 0/.25)}
@@ -390,8 +391,10 @@ function wire(a,b,from,to,col,pts,ends,o){
  const curve=new THREE.CatmullRomCurve3(pts.map(p=>V(...p)),false,'catmullrom',.45);
  const m=mesh(new THREE.TubeGeometry(curve,90,.85,7,false),M(col,{roughness:.45,transparent:true,opacity:1}),0,0,0,wireG);
  m.userData.wire=W.length;
+ // a wider invisible tube makes thin wires easy to click
+ const pick=new THREE.Mesh(new THREE.TubeGeometry(curve,60,2.6,6,false),new THREE.MeshBasicMaterial({visible:false}));pick.userData.wire=W.length;wireG.add(pick);
  const hs=(ends||[]).map(([x,y,z,dir])=>dir==='z'?box(2.5,2.5,14,housM(),x,y,z,wireG):box(2.5,14,2.5,housM(),x,y,z,wireG));
- W.push(Object.assign({a,b,from,to,col,mesh:m,hs,curve,fp:null,tp:null,rev:false,step:''},o));
+ W.push(Object.assign({a,b,from,to,col,mesh:m,pick,hs,curve,fp:null,tp:null,rev:false,step:''},o));
 }
 const TOP=114+.8+2.5+6+.3;
 // photos: USB at the front, so the 3V3…5V row is on the rover's right (x−) with 5V at the front,
@@ -467,7 +470,7 @@ function demos(){
 }
 
 /* ---------- state + panel ---------- */
-let mode='parts',sel='rover',step=0,exT=0,exV=0,showW=true,showL=true;
+let selW=null,mode='parts',sel='rover',step=0,exT=0,exV=0,showW=true,showL=true;
 let focus={ids:['rover'],wires:new Set(),levels:null};
 const labelsEl=$('#labels'),tip=$('#tip');
 const lbs={},tags=[];
@@ -488,6 +491,15 @@ function drawList(){
 }
 function drawInfo(){
  let h='';
+ if(selW){
+  const w=selW,st=STEPS.findIndex(s=>s.k===w.step),S1=STEPS[st];
+  h=`<p class="small">Wire</p><div class="wend"><span class="sw" style="background:${w.col}"></span><div><h3>Starts at</h3><p><b>${esc(w.from)}</b><br><span class="small">${esc(INFO[w.a].name)}</span></p></div></div>
+  <div class="wend"><span class="sw" style="background:${w.col}"></span><div><h3>Ends at</h3><p><b>${esc(w.to)}</b><br><span class="small">${esc(INFO[w.b].name)}</span></p></div></div>
+  ${pinMap([w])}
+  ${S1?`<p class="small">Fitted in step ${st+1}: ${esc(S1.title)}.</p>${S1.route?`<div><h3>Route it</h3><p>${esc(S1.route)}</p></div>`:''}`:''}
+  <div class="nav"><button id="wb">Show the whole rover</button>${S1?`<button id="ws" class="go">Go to step ${st+1}</button>`:''}</div>`;
+  $('#info').innerHTML=h;$('#wb').onclick=()=>select('rover');if(S1)$('#ws').onclick=()=>goStep(st);return;
+ }
  if(mode==='steps'){
   const s=STEPS[step],ws=W.filter(w=>w.step===s.k);
   h=`<p class="small">Step ${step+1} of ${STEPS.length}</p><h2>${esc(s.title)}</h2><ol class="do">${s.do.map(d=>`<li>${esc(d)}</li>`).join('')}</ol><p class="small">Why: ${esc(s.why)}</p>${s.route?`<div><h3>Route it</h3><p>${esc(s.route)}</p></div>`:''}
@@ -566,13 +578,13 @@ function setFocus(ids,ws,view){
    m.needsUpdate=true;
   }));
  });
- W.forEach(w=>{const on=all||focus.wires.has(w);w.mesh.material.opacity=on?1:.05;w.mesh.material.depthWrite=on;w.hs.forEach(h=>h.visible=on)});
+ W.forEach(w=>{const on=all||focus.wires.has(w);w.mesh.material.emissive.set(w===selW?w.col:0);w.mesh.material.emissiveIntensity=.45;w.mesh.material.opacity=on?1:.05;w.mesh.material.depthWrite=on;w.hs.forEach(h=>h.visible=on)});
  Object.entries(lbs).forEach(([k,b])=>{b.classList.toggle('on',!all&&ids.includes(k));b.hidden=!all&&!ids.includes(k)});
  // pin tags
  tags.forEach(t=>t.el.remove());tags.length=0;
  if(!all){
   ws.forEach(w=>{
-   [[w.fp,.03],[w.tp,.97]].forEach(([txt,t])=>{if(!txt)return;
+   [[w.fp||(w===selW?w.fl||INFO[w.a].name:''),.03],[w.tp||(w===selW?INFO[w.b].name:''),.97]].forEach(([txt,t])=>{if(!txt)return;
     const el=document.createElement('div');el.className='pt';el.textContent=txt;el.style.setProperty('--c',w.col);
     labelsEl.appendChild(el);tags.push({el,pos:()=>w.curve.getPoint(t),wire:true,w});
    });
@@ -582,9 +594,12 @@ function setFocus(ids,ws,view){
  if(demo.tof.visible)addTag('Obstacle 21 cm away. The pulse gets there and back in about 1.4 billionths of a second.',V(0,140,343));
  if(demo.cam.visible)addTag('The camera sees roughly 60–70° wide, depending on the lens.',V(0,170,400));
  if(!all&&hid.top&&ids.some(id=>TOPP.includes(id))){hid.top=false;$('#bt').setAttribute('aria-pressed',true)}
+ if(halo){wireG.remove(halo);halo.geometry.dispose();halo=null}
+ if(selW){halo=new THREE.Mesh(new THREE.TubeGeometry(selW.curve,120,2.2,10,false),new THREE.MeshBasicMaterial({color:0xffc400,transparent:true,opacity:.45,depthWrite:false}));wireG.add(halo)}
  layers();
- fly(view);
+ if(view!==false)fly(view);
 }
+let halo=null;
 /* layers: hide the top deck or the wheels to see the motor wiring underneath */
 const TOPP=['battery','expansion','esp32'],hid={top:false,wheels:false};
 const partOff=id=>hid.top&&TOPP.includes(id)||hid.wheels&&id==='wheels';
@@ -599,10 +614,16 @@ function addTag(t,p){const el=document.createElement('div');el.className='pt big
 const VIEWS={rover:null,tof:{t:[0,95,220],d:560},cam:{t:[0,70,230],d:600},motors:{t:[0,40,0],d:430},wheels:{t:[0,40,0],d:430},chassis:{t:[0,80,0],d:470},battery:{t:[0,120,-74],d:300},driver:{t:[0,60,15],d:300},expansion:{t:[0,122,-5],d:300},esp32:{t:[0,122,-5],d:300}};
 const fl={t:null,d:null};
 function fly(v){if(!v){fl.t=HOME.t.clone();fl.d=HOMED;return}fl.t=V(...v.t);fl.d=v.d}
-function select(id){mode='parts';sel=id;drawList();drawInfo();setFocus([id],id==='rover'?[]:wiresFor(id),VIEWS[id])}
+function select(id){selW=null;mode='parts';sel=id;drawList();drawInfo();setFocus([id],id==='rover'?[]:wiresFor(id),VIEWS[id])}
 const SVIEW={battery:{t:[-20,90,-40],d:380},motors:{t:[0,45,0],d:420},power:{t:[-25,90,0],d:420},control:{t:[-25,95,15],d:420},cam:{t:[0,95,70],d:440},tof:{t:[0,100,70],d:440}};
-function goStep(i){mode='steps';step=i;const s=STEPS[i];drawList();drawInfo();setFocus(s.parts,W.filter(w=>w.step===s.k),SVIEW[s.k])}
+function goStep(i){selW=null;mode='steps';step=i;const s=STEPS[i];drawList();drawInfo();setFocus(s.parts,W.filter(w=>w.step===s.k),SVIEW[s.k])}
 function pickPart(id){select(id)}
+// clicking a wire lights it up and names both ends; the camera stays where it is
+function pickWire(w){
+ selW=w;mode='parts';sel=null;drawList();drawInfo();
+ const b=new THREE.Box3().setFromPoints(w.curve.getPoints(40)),c=b.getCenter(V()),n=b.getSize(V()).length();
+ setFocus([w.a,w.b],[w],{t:[c.x,c.y,c.z],d:Math.min(800,Math.max(300,n*2.8))});
+}
 $('#tp').addEventListener('click',()=>select('rover'));
 $('#tw').addEventListener('click',()=>goStep(0));
 addEventListener('keydown',e=>{if(mode!=='steps'||e.target.matches('input'))return;if(e.key==='ArrowRight')goStep((step+1)%STEPS.length);if(e.key==='ArrowLeft'&&step)goStep(step-1)});
@@ -613,8 +634,8 @@ let pickables=[];
 function hit(e){
  const r=cv.getBoundingClientRect();mp.set((e.clientX-r.left)/r.width*2-1,-(e.clientY-r.top)/r.height*2+1);
  ray.setFromCamera(mp,cam);
- const ws=showW&&exV<.02?W.filter(w=>focus.all||focus.wires.has(w)).map(w=>w.mesh):[];
- const h=ray.intersectObjects(pickables.concat(ws).filter(shown),false)[0];if(!h)return null;
+ const ws=showW&&exV<.02?W.filter(w=>(focus.all||focus.wires.has(w))&&w.mesh.visible).map(w=>w.pick):[];
+ const h=ray.intersectObjects(pickables.filter(shown).concat(ws),false)[0];if(!h)return null;
  if(h.object.userData.wire!==undefined)return {wire:W[h.object.userData.wire]};
  let o=h.object;while(o&&o.userData.id===undefined)o=o.parent;return o?{id:o.userData.id}:null;
 }
@@ -622,7 +643,7 @@ let down=null;
 cv.addEventListener('pointerdown',e=>{down=[e.clientX,e.clientY]});
 cv.addEventListener('pointerup',e=>{
  if(!down||Math.hypot(e.clientX-down[0],e.clientY-down[1])>5)return;
- const h=hit(e);if(h&&h.wire)return;select(h?h.id:'rover');
+ const h=hit(e);if(h&&h.wire)return pickWire(h.wire);select(h?h.id:'rover');
 });
 cv.addEventListener('pointermove',e=>{
  if(e.buttons){tip.style.display='none';return}
