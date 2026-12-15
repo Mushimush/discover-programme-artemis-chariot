@@ -533,7 +533,7 @@ void processCommand(String cmd) {
     else if (cmd == "TEST") {
         Serial.println("\n=== MOTOR TEST ===");
 
-        Serial.println("1. LEFT FORWARD (GPIO13)...");
+        Serial.printf("1. LEFT FORWARD (IN3, GPIO%d)...\n", LEFT_FWD);
         digitalWrite(LEFT_FWD, HIGH);
         digitalWrite(LEFT_BWD, LOW);
         digitalWrite(RIGHT_FWD, LOW);
@@ -542,7 +542,7 @@ void processCommand(String cmd) {
         stopMotors();
         delay(500);
 
-        Serial.println("2. LEFT BACKWARD (GPIO14)...");
+        Serial.printf("2. LEFT BACKWARD (IN4, GPIO%d)...\n", LEFT_BWD);
         digitalWrite(LEFT_FWD, LOW);
         digitalWrite(LEFT_BWD, HIGH);
         digitalWrite(RIGHT_FWD, LOW);
@@ -551,7 +551,7 @@ void processCommand(String cmd) {
         stopMotors();
         delay(500);
 
-        Serial.println("3. RIGHT FORWARD (GPIO33)...");
+        Serial.printf("3. RIGHT FORWARD (IN1, GPIO%d)...\n", RIGHT_FWD);
         digitalWrite(LEFT_FWD, LOW);
         digitalWrite(LEFT_BWD, LOW);
         digitalWrite(RIGHT_FWD, HIGH);
@@ -560,7 +560,7 @@ void processCommand(String cmd) {
         stopMotors();
         delay(500);
 
-        Serial.println("4. RIGHT BACKWARD (GPIO32)...");
+        Serial.printf("4. RIGHT BACKWARD (IN2, GPIO%d)...\n", RIGHT_BWD);
         digitalWrite(LEFT_FWD, LOW);
         digitalWrite(LEFT_BWD, LOW);
         digitalWrite(RIGHT_FWD, LOW);
