@@ -81,6 +81,7 @@ def run(a):
             for _ in range(a.shots - 1):
                 time.sleep(a.shot_gap)
                 shots.append(cam.capture())
+            tof = rov.tof()               # cm straight ahead; the rover refreshes it every 2 s
             cur = gray(shots[0][0])
             dx, conf = shift_px(prev, cur) if prev is not None else (0.0, 0.0)
             deg = abs(dx) / PX_PER_DEG
@@ -92,10 +93,10 @@ def run(a):
                 open(os.path.join(out, name), "wb").write(j)
                 meta.write(json.dumps({"file": name, "step": step, "shot": k, "uptime_ms": u,
                                        "distance_m": a.distance, "shift_px": round(dx, 1),
-                                       "shift_conf": round(conf, 3)}) + "\n")
+                                       "shift_conf": round(conf, 3), "tof_cm": tof}) + "\n")
                 n += 1
             meta.flush()
-            print(f"step {step:3d}: shift {dx:+6.1f}px (conf {conf:.2f})  total ~{total_deg:5.0f} deg  "
+            print(f"step {step:3d}: shift {dx:+6.1f}px (conf {conf:.2f})  total ~{total_deg:5.0f} deg  ahead {tof} cm  "
                   f"photos {n}{'  NO TURN?' if not moved else ''}")
             prev = cur
             if stalls >= 3:
