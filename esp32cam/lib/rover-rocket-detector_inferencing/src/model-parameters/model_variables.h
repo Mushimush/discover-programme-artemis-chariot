@@ -143,11 +143,13 @@ const ei_impulse_t impulse_1190829_1 = {
     .project_name = "rover-rocket-detector",
     .impulse_id = 1,
     .impulse_name = "rocket-fomo",
-    .deploy_version = 1,
+    .deploy_version = 3,
 
     .nn_input_frame_size = 27648,
-    .raw_sample_count = 9216, // note a sample is 1 value from EVERY channel
-    .raw_samples_per_frame = 1, // aka total number of input axes/channels
+    // note a sample is 1 value from EVERY channel
+    .raw_sample_count = 9216,
+    // aka total number of input axes/channels
+    .raw_samples_per_frame = 1,
     .dsp_input_frame_size = 9216 * 1,
     .input_width = 96,
     .input_height = 96,
