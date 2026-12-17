@@ -12,7 +12,6 @@ ESP32-CAM                              ESP32 Rover
 ┌──────────────────┐  Serial 4800     ┌──────────────────┐
 │ Edge Impulse ML  │  GPIO14→GPIO16   │ L298N Motors (4) │
 │ WiFi Streaming   │ ───────────────> │ VL53L0X ToF      │
-│                  │                  │ Lift Servo       │
 │ /stream          │                  │ Web Control      │
 │ /detection       │                  │                  │
 │ /reset           │                  │                  │
@@ -27,7 +26,6 @@ ESP32-CAM                              ESP32 Rover
 | ESP32 DevKit | 1 | Motor control + sensors |
 | L298N Motor Driver | 1 | 2 channels, 4 motors |
 | VL53L0X ToF Sensor | 1 | Obstacle detection |
-| SG90 Servo | 1 | Lift arm | 
 | DC Motors | 4 | 2 left + 2 right (parallel) |
 
 ### Files
@@ -65,21 +63,16 @@ Each 3-pin header: [G] [V] [S]
 ### L298N Motor Driver Connections
 | ESP32 Dev Board Header | GPIO | S Pin | Connect To |
 |-------------------|------|-------|------------|
-| io13 | GPIO13 | S | L298N IN1 (Left FWD) |
-| io14 | GPIO14 | S | L298N IN2 (Left BWD) |
-| io33 | GPIO33 | S | L298N IN3 (Right FWD) |
-| io32 | GPIO32 | S | L298N IN4 (Right BWD) |
+| io13 | GPIO13 | S | L298N IN1 (Right FWD) |
+| io14 | GPIO14 | S | L298N IN2 (Right BWD) |
+| io33 | GPIO33 | S | L298N IN3 (Left FWD) |
+| io32 | GPIO32 | S | L298N IN4 (Left BWD) |
 | (any) | - | V (3.3V) | L298N ENA |
 | (any) | - | V (3.3V) | L298N ENB |
 | (bottom row) | - | GND | L298N GND |
 | (bottom row) | - | 5V | L298N 5V output |
 
 **Note:** GPIO26 and GPIO27 are broken on this board (stuck HIGH) - do not use.
-
-### Servo Connections (use 3-pin headers directly)
-| Servo | ESP32 Dev Board Header | GPIO | G | V | S |
-|-------|-------------------|------|---|---|---|
-| Lift Servo | io25 | GPIO25 | GND (brown) | 3.3V (red) | Signal (orange) |
 
 ### VL53L0X ToF Sensor (use I2C header)
 | ToF Pin | ESP32 Dev Board I2C Header | GPIO |
@@ -105,18 +98,17 @@ ESP32-CAM              ESP32 Dev Board                     L298N                
 │       5V <┼─────────┼─ VIN        │                │             │
 │      GND ─┼────────>│ GND         │                │             │
 └───────────┘         │             │                │             │
-                      │ io13 [S] ───┼───────────────>│ IN1         │──> Left motors
+                      │ io13 [S] ───┼───────────────>│ IN1         │──> Right motors
                       │ io14 [S] ───┼───────────────>│ IN2         │    (parallel)
                       │ (any) [V] ──┼───────────────>│ ENA         │
                       │             │                │             │
-                      │ io33 [S] ───┼───────────────>│ IN3         │──> Right motors
+                      │ io33 [S] ───┼───────────────>│ IN3         │──> Left motors
                       │ io32 [S] ───┼───────────────>│ IN4         │    (parallel)
                       │ (any) [V] ──┼───────────────>│ ENB         │
                       │             │                │             │
                       │ VIN <───────┼────────────────│ 5V          │
                       │ GND ────────┼───────────────>│ GND         │
                       │             │                └─────────────┘
-                      │ io25 [G V S]┼──> Lift Servo
                       │ [GND 3.3V GPIO21 GPIO22] ──> ToF (SDA/SCL)
                       └─────────────┘
 ```
@@ -141,8 +133,6 @@ Format: `COMMAND|label|confidence` (e.g., `SLOW|matcha|85`)
 | `GOAL` | Stop - goal reached |
 | `STOP` | Pause - stop motors, ignore CAM commands |
 | `RESUME` | Resume listening to CAM commands |
-| `LIFT_UP` | Raise arm (90°) |
-| `LIFT_DOWN` | Lower arm (0°) |
 
 ### ESP32-CAM Endpoints
 
@@ -179,7 +169,6 @@ else if matcha detected  → SLOW (approach)
 | `PULSE_DURATION` | 100ms | esp32_dev_board/src/main.cpp |
 | `SLOW_PULSE_DURATION` | 125ms | esp32_dev_board/src/main.cpp |
 | `STEER_PULSE_DURATION` | 75ms | esp32_dev_board/src/main.cpp |
-| `SERVO_CENTER` | 70 | esp32_dev_board/src/main.cpp |
 
 ---
 
@@ -200,7 +189,6 @@ else if matcha detected  → SLOW (approach)
 - ESP32-CAM GPIO14 → Rover GPIO16
 - L298N: IN1→GPIO13, IN2→GPIO14, IN3→GPIO33, IN4→GPIO32
 - ToF: SDA→GPIO21, SCL→GPIO22
-- Lift Servo: GPIO25
 
 **4. Test**
 - Check Serial Monitors for IPs
