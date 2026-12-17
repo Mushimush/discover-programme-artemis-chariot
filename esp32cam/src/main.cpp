@@ -21,6 +21,8 @@
 #include <esp_http_server.h>
 #include <ArduinoOTA.h>
 #include <Preferences.h>
+#include <ESPmDNS.h>
+#include <esp_system.h>
 #include "target_verifier.h"
 #if __has_include("ota_secret.h")
 #include "ota_secret.h"
@@ -37,6 +39,11 @@
 #else
 const char* WIFI_SSID = "YourWiFiName";
 const char* WIFI_PASSWORD = "YourWiFiPassword";
+#endif
+// The camera answers at http://<CAM_NAME>.local/ so nobody has to look up its IP.
+// With several rovers on one WiFi, give each camera its own name in wifi_secret.h.
+#ifndef CAM_NAME
+#define CAM_NAME "rover-cam"
 #endif
 
 #define PWDN_GPIO_NUM     32
@@ -87,7 +94,11 @@ const char* WIFI_PASSWORD = "YourWiFiPassword";
  * at that spot. The rover only acts once that has happened on consecutive
  * frames in roughly the same place ("locked"). */
 #define VERIFY_SLACK_PX                10     // model centroid may sit this far outside the blob
+#if USE_COLOUR_CHECK
 #define LOCK_FRAMES                    2      // consecutive verified frames needed to lock on
+#else
+#define LOCK_FRAMES                    3      // no colour check: the model must agree with itself 3 frames in a row
+#endif
 #define LOCK_GATE_PX                   60     // ...and they must be within this distance of each other
 #define MAX_VERIFIER_ONLY_FRAMES       2      // while locked, frames the verifier may carry alone
 
@@ -140,6 +151,19 @@ static int  verifierOnlyStreak = 0;
 
 // Running totals since boot (shown at /detection) so field performance can be measured
 static uint32_t statFrames = 0, statModelHits = 0, statVerified = 0, statRejected = 0, statTooDark = 0;
+
+// Health / diagnostics (reported by /health)
+static uint32_t bootCount = 0;
+static uint32_t brownoutCount = 0;   // restarts caused by the 5 V supply dipping (kept across power cycles)
+static esp_reset_reason_t resetReason = ESP_RST_UNKNOWN;
+static uint32_t statCaptureFail = 0;       // frames the camera sensor failed to deliver
+static uint32_t linkSeq = 0;               // heartbeat number sent to the rover
+static uint32_t linkCommandsSent = 0;
+static unsigned long linkLastCommandMs = 0;
+static unsigned long linkLastHeartbeatMs = 0;
+static char linkLastCommand[40] = "";
+static unsigned long wifiDownSinceMs = 0;
+static bool netServicesStarted = false;
 
 // Timing for detection
 unsigned long last_inference_time = 0;
@@ -315,6 +339,10 @@ bool startStreamServer(void);
 void setupOTA(void);
 esp_err_t capture_handler(httpd_req_t *req);
 esp_err_t pause_handler(httpd_req_t *req);
+esp_err_t health_handler(httpd_req_t *req);
+void sendToRover(const String &payload, bool isCommand = true);
+void serviceLink(void);
+const char* resetReasonName(esp_reset_reason_t r);
 
 /**
 * @brief      Arduino setup function
@@ -356,12 +384,26 @@ void setup()
     }
 
     prefs.begin("rovercam", false);
+    // Why did we (re)start, and how many times so far? BROWNOUT = the 5 V supply dipped.
+    resetReason = esp_reset_reason();
+    bootCount = prefs.getUInt("boots", 0) + 1;
+    prefs.putUInt("boots", bootCount);
+    brownoutCount = prefs.getUInt("brownouts", 0);
+    if (resetReason == ESP_RST_BROWNOUT) prefs.putUInt("brownouts", ++brownoutCount);
+    Serial.printf("Boot #%u, last reset: %s, brownouts so far: %u\n", bootCount,
+                  resetReasonName(resetReason), brownoutCount);
+    // Tell the rover board we have just started, BEFORE WiFi comes on. WiFi start is
+    // the moment a weak supply fails, so without this a restart loop is silent.
+    sendToRover("BOOT|" + String(bootCount) + "|" + resetReasonName(resetReason) +
+                "|" + String(brownoutCount), false);
+    Serial2.flush();
     inferencePaused = prefs.getBool("paused", true);
     Serial.printf("Detection is %s (change with /pause?on=0|1)\n", inferencePaused ? "PAUSED" : "ON");
 
     // Connect to WiFi
     if (connectWiFi()) {
         setupOTA();
+        netServicesStarted = true;
         // Start stream server
         if (startStreamServer()) {
             Serial.println("\n=== WiFi Streaming Ready ===");
@@ -385,16 +427,85 @@ void setup()
  */
 void setupOTA(void) {
 #ifdef OTA_PASSWORD
-    ArduinoOTA.setHostname("rover-cam");
+    ArduinoOTA.setHostname(CAM_NAME);        // also registers <CAM_NAME>.local
     ArduinoOTA.setPassword(OTA_PASSWORD);
     ArduinoOTA.onStart([]() { Serial.println("OTA: update starting"); });
     ArduinoOTA.onEnd([]() { Serial.println("OTA: done, rebooting"); });
     ArduinoOTA.onError([](ota_error_t e) { Serial.printf("OTA: error %u\n", e); });
     ArduinoOTA.begin();
-    Serial.println("OTA updates enabled (host rover-cam, port 3232)");
+    Serial.println("OTA updates enabled (port 3232)");
 #else
+    MDNS.begin(CAM_NAME);
     Serial.println("OTA disabled: src/ota_secret.h missing");
 #endif
+    MDNS.addService("http", "tcp", 80);
+    Serial.printf("Open http://%s.local/  (health: http://%s.local/health)\n", CAM_NAME, CAM_NAME);
+}
+
+/**
+ * @brief   Every line to the rover ends with *XX, a checksum (all characters
+ *          XORed together, in hex), so the rover can drop a line damaged by a
+ *          loose wire or motor noise instead of acting on it.
+ */
+void sendToRover(const String &payload, bool isCommand) {
+    uint8_t sum = 0;
+    for (unsigned int i = 0; i < payload.length(); i++) sum ^= (uint8_t)payload[i];
+    char tail[4];
+    snprintf(tail, sizeof(tail), "*%02X", sum);
+    Serial2.print(payload);
+    Serial2.println(tail);
+    if (isCommand) {
+        linkCommandsSent++;
+        linkLastCommandMs = millis();
+        strncpy(linkLastCommand, payload.c_str(), sizeof(linkLastCommand) - 1);
+    }
+}
+
+/**
+ * @brief   Runs on every pass of loop(), paused or not.
+ *          - Heartbeat "HB|n" to the rover once a second: proof that the camera
+ *            and the serial wire are alive even when there is nothing to say.
+ *          - If WiFi was down at power-up or drops later, keep asking for it and
+ *            start the web pages as soon as it is there.
+ */
+void serviceLink(void) {
+    if (millis() - linkLastHeartbeatMs >= 1000) {
+        linkLastHeartbeatMs = millis();
+        sendToRover("HB|" + String(linkSeq++), false);
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+        wifiDownSinceMs = 0;
+        if (!netServicesStarted) {
+            netServicesStarted = true;
+            setupOTA();
+            startStreamServer();
+        }
+    } else {
+        if (wifiDownSinceMs == 0) wifiDownSinceMs = millis();
+        if (millis() - wifiDownSinceMs > 15000) {
+            wifiDownSinceMs = millis();
+            Serial.println("WiFi down, reconnecting...");
+            WiFi.disconnect();
+            WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+        }
+    }
+}
+
+const char* resetReasonName(esp_reset_reason_t r) {
+    switch (r) {
+        case ESP_RST_POWERON:   return "POWER_ON";
+        case ESP_RST_EXT:       return "RESET_PIN";
+        case ESP_RST_SW:        return "SOFTWARE";
+        case ESP_RST_PANIC:     return "CRASH";
+        case ESP_RST_INT_WDT:   return "WATCHDOG_INT";
+        case ESP_RST_TASK_WDT:  return "WATCHDOG_TASK";
+        case ESP_RST_WDT:       return "WATCHDOG";
+        case ESP_RST_DEEPSLEEP: return "DEEP_SLEEP";
+        case ESP_RST_BROWNOUT:  return "BROWNOUT";
+        case ESP_RST_SDIO:      return "SDIO";
+        default:                return "UNKNOWN";
+    }
 }
 
 /**
@@ -402,7 +513,8 @@ void setupOTA(void) {
 */
 void loop()
 {
-    ArduinoOTA.handle();   // over-the-air updates (esp32cam/auto/deploy.py)
+    if (netServicesStarted) ArduinoOTA.handle();   // over-the-air updates (esp32cam/auto/deploy.py)
+    serviceLink();         // heartbeat to the rover + WiFi keep-alive
 
     if (inferencePaused) {  // data capture: leave the camera to /capture and the stream
         delay(20);
@@ -461,7 +573,7 @@ void loop()
         ei_printf("  GOAL REACHED - waiting for reset\n");
         Serial.println("*** GOAL REACHED - WAITING FOR RESET ***");
         navigation_command = "GOAL";
-        Serial2.println(navigation_command);
+        sendToRover(navigation_command);
         return;
     }
 
@@ -479,9 +591,16 @@ void loop()
 
     // ---- Stage 2: the verifier looks at the full-resolution frame.
     // snapshot_buf is BGR (see ei_camera_get_data), so red is byte 2 and blue is byte 0.
+#if USE_COLOUR_CHECK
     int blob_count = tinVerifier.analyse(snapshot_buf, FRAME_WIDTH, FRAME_HEIGHT, 2, 0,
                                          tin_excess, tin_queue, tinBlobs, MAX_TIN_BLOBS);
     const bool too_dark = (tinVerifier.status == TARGET_SCENE_TOO_DARK);
+#else
+    // Colour check off (target_config.h): the model's own box is used as the
+    // target, and Stage 3 below demands LOCK_FRAMES agreeing frames in a row.
+    int blob_count = 0;
+    const bool too_dark = false;
+#endif
     if (too_dark) statTooDark++;
 
     int tin_ix = -1;            // index into tinBlobs of the accepted tin, or -1
@@ -497,9 +616,25 @@ void loop()
         model_conf = bb.value;
         int mx = MODEL_CROP_OFFSET_X + (int)((bb.x + bb.width / 2.0f) * MODEL_TO_FRAME_SCALE);
         int my = MODEL_CROP_OFFSET_Y + (int)((bb.y + bb.height / 2.0f) * MODEL_TO_FRAME_SCALE);
+#if USE_COLOUR_CHECK
         tin_ix = TargetVerifier::matchPoint(tinBlobs, blob_count, mx, my, VERIFY_SLACK_PX);
+#else
+        TargetBlob &mb = tinBlobs[0];
+        mb = TargetBlob();
+        mb.x0 = MODEL_CROP_OFFSET_X + (int)(bb.x * MODEL_TO_FRAME_SCALE);
+        mb.y0 = MODEL_CROP_OFFSET_Y + (int)(bb.y * MODEL_TO_FRAME_SCALE);
+        mb.x1 = mb.x0 + (int)(bb.width * MODEL_TO_FRAME_SCALE) - 1;
+        mb.y1 = mb.y0 + (int)(bb.height * MODEL_TO_FRAME_SCALE) - 1;
+        mb.cx = mx;
+        mb.cy = my;
+        mb.area = mb.width() * mb.height();
+        mb.mean_excess = 0;
+        mb.is_tin = true;
+        blob_count = 1;
+        tin_ix = 0;
+#endif
         if (tin_ix >= 0) {
-            note = "model+verifier";
+            note = USE_COLOUR_CHECK ? "model+verifier" : "model";
             verifierOnlyStreak = 0;
         } else {
             statRejected++;
@@ -613,13 +748,13 @@ void loop()
             Serial.println("  Counters reset (object lost)");
 
             // Send SEARCH command
-            Serial2.println(navigation_command);
+            sendToRover(navigation_command);
             delay(400);  // Wait for turn to complete before next detection
         } else if (lockedOn) {
             // Keep moving forward slowly - might just be a brief miss
             navigation_command = "SLOW";
             ei_printf("  Navigation Command: %s (continuing forward)\n", navigation_command.c_str());
-            Serial2.println(navigation_command);
+            sendToRover(navigation_command);
         } else {
             // Never confirmed anything: do not drive blind, just wait for the next frame
             navigation_command = "HOLD";
@@ -637,7 +772,7 @@ void loop()
         String fullCommand = navigation_command + "|" +
                             String(latest_detection.label) + "|" +
                             String((int)(latest_detection.confidence * 100));
-        Serial2.println(fullCommand);
+        sendToRover(fullCommand);
     }
 
 #else
@@ -657,15 +792,8 @@ void loop()
     ei_printf("-------------------------\n");
 
 
-    // Keep WiFi alive (check occasionally)
-    static unsigned long last_wifi_check = 0;
-    if (millis() - last_wifi_check > 10000) {  // Check every 10 seconds
-        if (WiFi.status() != WL_CONNECTED) {
-            Serial.println("WiFi disconnected! Reconnecting...");
-            connectWiFi();
-        }
-        last_wifi_check = millis();
-    }
+    // WiFi keep-alive now lives in serviceLink(), which also runs while paused
+    // and never blocks the detection loop.
 }
 
 /**
@@ -866,6 +994,7 @@ bool connectWiFi(void) {
     Serial.printf("Connecting to WiFi: %s\n", WIFI_SSID);
 
     WiFi.mode(WIFI_STA);
+    WiFi.setHostname(CAM_NAME);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
     int attempts = 0;
@@ -1053,6 +1182,7 @@ bool startStreamServer(void) {
     httpd_uri_t reset_uri     = { .uri = "/reset",     .method = HTTP_GET, .handler = reset_handler,     .user_ctx = NULL };
     httpd_uri_t pause_uri     = { .uri = "/pause",     .method = HTTP_GET, .handler = pause_handler,     .user_ctx = NULL };
     httpd_uri_t capture_uri   = { .uri = "/capture",   .method = HTTP_GET, .handler = capture_handler,   .user_ctx = NULL };
+    httpd_uri_t health_uri    = { .uri = "/health",    .method = HTTP_GET, .handler = health_handler,    .user_ctx = NULL };
     httpd_uri_t stream_uri    = { .uri = "/stream",    .method = HTTP_GET, .handler = stream_handler,    .user_ctx = NULL };
 
     Serial.println("Starting web server on port 80, stream on port 81");
@@ -1065,6 +1195,7 @@ bool startStreamServer(void) {
     httpd_register_uri_handler(camera_httpd, &reset_uri);
     httpd_register_uri_handler(camera_httpd, &capture_uri);
     httpd_register_uri_handler(camera_httpd, &pause_uri);
+    httpd_register_uri_handler(camera_httpd, &health_uri);
 
     config.server_port = 81;
     config.ctrl_port = 32769;
@@ -1093,6 +1224,34 @@ esp_err_t pause_handler(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     const char *r = inferencePaused ? "{\"paused\":true}" : "{\"paused\":false}";
     return httpd_resp_send(req, r, HTTPD_RESP_USE_STRLEN);
+}
+
+/**
+ * @brief   Everything the camera board knows about its own state, as JSON.
+ *          tools/doctor.py reads this.
+ */
+esp_err_t health_handler(httpd_req_t *req) {
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    unsigned long now = millis();
+    char json[800];
+    snprintf(json, sizeof(json),
+        "{\"device\":\"camera\",\"name\":\"%s\",\"firmware\":\"" __DATE__ " " __TIME__ "\","
+        "\"uptime_s\":%lu,\"reset_reason\":\"%s\",\"boot_count\":%u,\"brownout_count\":%u,"
+        "\"wifi\":{\"connected\":true,\"ip\":\"%s\",\"rssi\":%d},"
+        "\"heap\":{\"free\":%u,\"min_free\":%u,\"psram_free\":%u},"
+        "\"camera\":{\"ok\":%s,\"capture_failures\":%u},"
+        "\"state\":{\"paused\":%s,\"target\":\"%s\",\"frames\":%u},"
+        "\"rover_link\":{\"tx_pin\":14,\"heartbeats_sent\":%u,\"commands_sent\":%u,"
+        "\"last_command\":\"%s\",\"last_command_age_ms\":%ld}}",
+        CAM_NAME, now / 1000, resetReasonName(resetReason), bootCount, brownoutCount,
+        WiFi.localIP().toString().c_str(), WiFi.RSSI(),
+        ESP.getFreeHeap(), ESP.getMinFreeHeap(), ESP.getFreePsram(),
+        is_initialised ? "true" : "false", statCaptureFail,
+        inferencePaused ? "true" : "false", TARGET_LABEL, statFrames,
+        linkSeq, linkCommandsSent,
+        linkLastCommand, linkLastCommandMs ? (long)(now - linkLastCommandMs) : -1L);
+    return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
 }
 
 /**
@@ -1192,6 +1351,7 @@ bool ei_camera_capture(uint32_t img_width, uint32_t img_height, uint8_t *out_buf
 
     if (!fb) {
         ei_printf("Camera capture failed\n");
+        statCaptureFail++;
         return false;
     }
 

@@ -65,13 +65,25 @@ def _cache():
         return {}
 
 
+NAMES = {"camera": "rover-cam.local", "rover": "rover.local"}   # set by the firmware (mDNS)
+
+
+def by_name(kind, check):
+    """Both boards announce a fixed name; ask for it before scanning the network."""
+    try:
+        ip = socket.gethostbyname(NAMES[kind])
+    except OSError:
+        return None
+    return ip if check(ip) else None
+
+
 def find(kind):
     check = is_camera if kind == "camera" else is_rover
     c = _cache()
     ip = c.get(kind)
     if ip and check(ip):
         return ip
-    ip = scan(check)
+    ip = by_name(kind, check) or scan(check)
     if not ip:
         raise RuntimeError(f"{kind} not found on the network (is it powered and on WiFi?)")
     c[kind] = ip
@@ -122,6 +134,14 @@ class Rover:
 
     def status(self):
         return http(f"http://{self.ip}/status").strip()
+
+    def tof(self):
+        """Distance straight ahead in cm (newest reading, refreshed every 2 s), or None."""
+        try:
+            line = http(f"http://{self.ip}/tof", timeout=4).strip().split("\n")[0]
+            return int(line.split()[0])
+        except Exception:
+            return None
 
     def turn(self, direction="RIGHT", pulses=1, gap=0.05):
         """Spin on the spot in 100 ms pulses (each pulse self-stops)."""

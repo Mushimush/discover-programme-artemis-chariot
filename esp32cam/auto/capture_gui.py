@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Capture GUI: a local web page to collect training photos by hand.
 
-    python3 auto/capture_gui.py          # then open http://127.0.0.1:8765
+    python3 auto/capture_gui.py                  # then open http://127.0.0.1:8765
+    python3 auto/capture_gui.py 192.168.1.50     # use the camera at this address
+
+Give the camera's address when several rovers share one WiFi; without it the
+first camera found on the network is used, which may be another team's.
 
 Shows what the camera sees (about 1-2 frames a second), lets you pick the
 rocket distance, and start/stop a recording round. Each round is its own
@@ -23,7 +27,7 @@ PORT = 8765
 MIN_CHANGE = 1.0
 
 state = {"latest": None, "rec": None, "msg": "", "lock": threading.Lock()}
-cam = Camera()
+cam = Camera(sys.argv[1] if len(sys.argv) > 1 else None)
 cam.pause(True)
 
 
@@ -43,6 +47,8 @@ def loop():
             state["msg"] = f"camera: {e}"
             time.sleep(1)
             continue
+        if state["msg"].startswith("camera:"):
+            state["msg"] = ""          # the camera is answering again
         state["latest"] = jpg
         rec = state["rec"]
         if not rec:
