@@ -172,8 +172,6 @@ Your robot has a web interface for manual control:
 | PAUSE | Stop motors, ignore camera commands |
 | RESUME | Resume autonomous mode + reset goal |
 | SEARCH | Trigger search behavior |
-| LIFT UP | Raise servo arm |
-| LIFT DOWN | Lower servo arm |
 | RESET GOAL | Reset the "goal reached" state on camera |
 
 ### PAUSE and RESUME
@@ -354,7 +352,6 @@ You've built an autonomous robot that can:
 | Left Backward | 14 |
 | Right Forward | 33 |
 | Right Backward | 32 |
-| Servo | 25 |
 | ToF SDA | 21 |
 | ToF SCL | 22 |
 | CAM TX → Rover RX | 14 → 16 |

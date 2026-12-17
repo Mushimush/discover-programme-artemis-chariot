@@ -27,3 +27,9 @@ training_images/
 
 # Logs
 *.log
+firmware_backups/
+
+# WiFi credentials (kept out of the public repo)
+**/src/wifi_secret.h
+# WiFi update password
+**/src/ota_secret.h
