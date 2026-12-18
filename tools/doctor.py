@@ -133,7 +133,11 @@ def diagnose(rover_host, rover, cam_host, cam):
         check_battery(rover, out)
         check_wifi("Rover", rover, out)
         tof = rover.get("tof", {})
-        if tof.get("ok"):
+        if tof.get("fitted") is False:
+            out.append((WARN, "Distance sensor is switched off in the rover code (USE_TOF_SENSOR 0)",
+                        "The rover drives, but does not stop for walls or obstacles. "
+                        "Fit a sensor and set USE_TOF_SENSOR to 1 when you have one."))
+        elif tof.get("ok"):
             out.append((OK, f"Distance sensor works ({tof.get('cm')} cm ahead)", ""))
         else:
             out.append((FAIL, "Distance (ToF) sensor not answering",
