@@ -82,6 +82,15 @@ const char* WIFI_PASSWORD = "YourWiFiPassword";
 #define RIGHT_FWD  13  // IN1
 #define RIGHT_BWD  14  // IN2
 
+// ----- ToF distance sensor -----
+// 1 = the rover has a distance sensor (normal).
+// 0 = no sensor fitted. The rover still drives and still follows the camera,
+//     but it does NOT stop for walls or obstacles: it stops only when the
+//     camera sends GOAL, when you click PAUSE, or when the safety timer runs out.
+#ifndef USE_TOF_SENSOR
+#define USE_TOF_SENSOR 1
+#endif
+
 // ----- ToF Distance Thresholds (cm) -----
 #define OBSTACLE_DISTANCE_CM 20
 #define TARGET_DISTANCE_CM   10
@@ -250,6 +259,7 @@ void setup() {
     prefs.putUInt("boots", bootCount);
 
     // ToF sensor
+#if USE_TOF_SENSOR
     Wire.begin(21, 22);   // SDA=21, SCL=22
     tofSensor.setTimeout(200);
     if (tofSensor.init()) {
@@ -258,6 +268,9 @@ void setup() {
     } else {
         Serial.println("ToF sensor NOT detected");
     }
+#else
+    Serial.println("ToF sensor switched off in the code (USE_TOF_SENSOR 0): the rover will not stop for obstacles");
+#endif
 
     Serial.println("\n================================");
     Serial.println("ESP32 Rover Motor Controller");
@@ -374,7 +387,7 @@ void loop() {
 
     // ToF: look for a missing sensor again every few seconds, so a reseated
     // plug comes back without a restart
-    if (!tofAvailable && millis() - lastTofRetryMs > TOF_RETRY_INTERVAL) {
+    if (USE_TOF_SENSOR && !tofAvailable && millis() - lastTofRetryMs > TOF_RETRY_INTERVAL) {
         lastTofRetryMs = millis();
         // Quick "is anything at the sensor's address?" first. A full init() on a
         // dead bus freezes the rover for over a second.
@@ -567,7 +580,7 @@ void serviceStatusLed() {
     int blinks = 0;
     if (battLow) blinks = 1;
     else if (WiFi.status() != WL_CONNECTED) blinks = 2;
-    else if (!tofAvailable) blinks = 3;
+    else if (USE_TOF_SENSOR && !tofAvailable) blinks = 3;
     else if (!cameraAlive()) blinks = 4;
 
     if (blinks == 0) { digitalWrite(STATUS_LED_PIN, HIGH); return; }
@@ -610,7 +623,8 @@ String healthJson() {
     j += ",\"paused\":" + String(isPaused ? "true" : "false");
     j += ",\"motors_running\":" + String(motorsRunning ? "true" : "false");
     j += ",\"watchdog_stops\":" + String(watchdogStops) + "}";
-    j += ",\"tof\":{\"ok\":" + String(tofAvailable ? "true" : "false");
+    j += ",\"tof\":{\"fitted\":" + String(USE_TOF_SENSOR ? "true" : "false");
+    j += ",\"ok\":" + String(tofAvailable ? "true" : "false");
     j += ",\"cm\":" + String(lastTofCm);
     j += ",\"age_ms\":" + String(lastTofOkMs ? (long)(now - lastTofOkMs) : -1);
     j += ",\"timeouts\":" + String(tofTimeouts) + "}";
