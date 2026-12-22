@@ -149,6 +149,11 @@ def diagnose(rover_host, rover, cam_host, cam):
         if cam_host:
             out.append((FAIL, f"Camera answers at {cam_host} but has old firmware (no /health)",
                         "Upload the current esp32cam firmware."))
+        elif rover is not None and rover.get("run", {}).get("active"):
+            secs = rover["run"].get("seconds", 0)
+            out.append((INFO, f"Camera is in run mode: its WiFi is off while the rover drives ({secs} s so far)",
+                        "This is normal. It comes back when the rover reaches the target or the time limit runs out. "
+                        "To stop early, press STOP on the rover page."))
         else:
             out.append((FAIL, "Camera not found on the WiFi",
                         "Check the camera's 5V and GND wires. The camera needs a steady 5 V: "

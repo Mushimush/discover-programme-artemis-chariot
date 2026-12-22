@@ -143,7 +143,7 @@ const ei_impulse_t impulse_1190829_1 = {
     .project_name = "rover-rocket-detector",
     .impulse_id = 1,
     .impulse_name = "rocket-fomo",
-    .deploy_version = 3,
+    .deploy_version = 6,
 
     .nn_input_frame_size = 27648,
     // note a sample is 1 value from EVERY channel
