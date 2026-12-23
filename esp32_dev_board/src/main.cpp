@@ -870,8 +870,8 @@ void serviceStatusLed() {
     int blinks = 0;
     if (battLow) blinks = 1;
     else if (WiFi.status() != WL_CONNECTED) blinks = 2;
-    else if (USE_TOF_SENSOR && !tofAvailable) blinks = 3;
-    else if (!cameraAlive()) blinks = 4;
+    else if (!cameraAlive()) blinks = 4;                 // before the sensor: the rover cannot run without the camera
+    else if (USE_TOF_SENSOR && !tofAvailable) blinks = 3; // the distance sensor is optional: the rover still runs
 
     if (blinks == 0) { digitalWrite(STATUS_LED_PIN, HIGH); return; }
     unsigned long t = millis() % (blinks * 400UL + 1200UL);
@@ -1030,7 +1030,7 @@ a{color:#8ab4ff;font-size:13px}
 <div id="story"><div>Nothing yet. Press START when the rover is in place.</div></div>
 </div>
 
-<div class="card" id="foundcard" style="display:none"><h2>Rocket found: what the camera sees</h2>
+<div class="card" id="foundcard" style="display:none"><h2>Rocket found: the last picture with the rocket in it</h2>
 <div id="foundbox"><img id="found" alt="" style="image-rendering:auto"><div id="foundwait"><span class="spinner"></span><span id="foundnote"></span></div></div>
 </div>
 
@@ -1061,7 +1061,7 @@ function say(p){
   if(c==='GOAL')return ['Arrived at the rocket. Stopping.','good'];
   if(c.indexOf('SEARCH')===0)return ['No rocket in view. Turning to look around.',''];
   if(c==='CANDIDATE')return ['Something looks like the rocket ('+pc+' sure). Looking again to be certain.',''];
-  if(c==='HOLD')return [seen?'Close to the rocket. Checking before stopping.':'Cannot see the rocket in this picture. Looking again before deciding.',''];
+  if(c==='HOLD')return [seen?'Close to the rocket. Checking before stopping.':'No rocket in this picture. Taking another picture.',''];
   if(c==='TURN_LEFT')return ['Rocket seen '+where+' ('+pc+' sure). Turning left to face it.','good'];
   if(c==='TURN_RIGHT')return ['Rocket seen '+where+' ('+pc+' sure). Turning right to face it.','good'];
   if(c==='SLOW'||c==='FORWARD')return ['Rocket seen '+where+' ('+pc+' sure). Moving closer.','good'];
