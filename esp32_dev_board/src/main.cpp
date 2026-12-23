@@ -92,18 +92,18 @@ const char* WIFI_PASSWORD = "YourWiFiPassword";
 #define RIGHT_FWD  13  // IN1
 #define RIGHT_BWD  14  // IN2
 
-// ----- ToF distance sensor -----
-// 1 = the rover has a distance sensor (normal).
-// 0 = no sensor fitted. The rover still drives and still follows the camera,
-//     but it does NOT stop for walls or obstacles: it stops only when the
-//     camera sends GOAL, when you click PAUSE, or when the safety timer runs out.
-#ifndef USE_TOF_SENSOR
-#define USE_TOF_SENSOR 1
-#endif
+// ----- The numbers students may change -----
+// The distance sensor switch, the two distances and the two turn steps are in
+// settings.h, a short file written for students. Everything else stays here.
+#include "settings.h"
 
-// ----- ToF Distance Thresholds (cm) -----
-#define OBSTACLE_DISTANCE_CM 20
-#define TARGET_DISTANCE_CM   10
+
+
+
+
+
+
+
 
 // ----- Timing Constants (ms) -----
 #define COMMAND_TIMEOUT      2000    // wheels stop this long after their controller goes quiet
@@ -138,11 +138,11 @@ int DUTY_START = 120;   // power the ramp starts from (below this the wheels do 
 int DUTY_TURN  = 255;   // power while turning on the spot
 int DUTY_DRIVE = 255;   // power for FWD / BWD
 int DUTY_SLOW  = 255;   // power for a slow step forward
-int ARC_MS     = 150;   // one lining-up step when following the camera: a short forward curve
+int ARC_MS     = TURN_STEP_MS;   // one lining-up step when following the camera: a short forward curve
 int ARC_OUTER  = 255;   // power of the outer side during that curve
 int ARC_INNER  = 0;     // power of the inner side (lower = tighter curve)
 int SEARCH_MODE   = 1;   // 1 = search by a forward curve then a backward curve (turns without the wheels scrubbing), 0 = turn on the spot
-int SEARCH_ARC_MS = 180; // length of each of those two curves
+int SEARCH_ARC_MS = SEARCH_STEP_MS; // length of each of those two curves
 int LEFT_SCALE  = 100;  // percent of power the left side gets: lower it if the rover pulls to the right
 int RIGHT_SCALE = 100;  // same for the right side
 // The two sides are not equally strong, and a motor at reduced power may not start
