@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Capture GUI: a local web page to collect training photos by hand.
 
-    python3 auto/capture_gui.py                  # then open http://127.0.0.1:8765
-    python3 auto/capture_gui.py 192.168.1.50     # use the camera at this address
+    python3 auto/capture_gui.py                    # then open http://127.0.0.1:8765
+    python3 auto/capture_gui.py --rover rover-3    # your own rover, when several share one WiFi
+    python3 auto/capture_gui.py 192.168.1.50       # a camera that is already on WiFi, by address
 
-Give the camera's address when several rovers share one WiFi; without it the
-first camera found on the network is used, which may be another team's.
+The camera's WiFi is normally off. This tool asks the rover board to switch it
+on (the rover passes that to the camera over their wire), and switches it off
+again when you close the tool with Ctrl+C. So the rover must be switched on.
 
 Shows what the camera sees (about 1-2 frames a second), lets you pick the
 rocket distance, and start/stop a recording round. Each round is its own
@@ -14,7 +16,7 @@ are almost identical to the last saved one are skipped. A STOP WHEELS button
 stops the rover. The camera's detection stays paused the whole time.
 Served on localhost only.
 """
-import datetime, http.server, json, os, socketserver, sys, threading, time, urllib.parse
+import argparse, datetime, http.server, json, os, signal, socket, socketserver, sys, threading, time, urllib.parse, urllib.request
 import cv2
 import numpy as np
 
@@ -27,13 +29,59 @@ PORT = 8765
 MIN_CHANGE = 1.0
 
 state = {"latest": None, "rec": None, "msg": "", "lock": threading.Lock()}
-cam = Camera(sys.argv[1] if len(sys.argv) > 1 else None)
-cam.pause(True)
+
+
+def camera_through_rover(name):
+    """Ask the rover board to switch the camera's WiFi on; return (rover address, camera address)."""
+    host = name if name.replace(".", "").isdigit() or name.endswith(".local") else name + ".local"
+    try:
+        rover_ip = socket.gethostbyname(host)      # look the name up once; it is slow on some computers
+    except OSError:
+        sys.exit(f"Cannot find {host} on this WiFi. Is the rover switched on, and is this computer on the same WiFi?")
+    print("Rover found. Switching the camera's WiFi on ...", flush=True)
+    urllib.request.urlopen(f"http://{rover_ip}/cmd?action=CAM_WIFI_ON", timeout=6).read()
+    t0 = time.time()
+    while time.time() - t0 < 60:
+        try:
+            h = json.loads(urllib.request.urlopen(f"http://{rover_ip}/health", timeout=6).read())
+            if h["cam_net"]["ip"] not in ("-", "0.0.0.0", ""):
+                return rover_ip, h["cam_net"]["ip"]
+        except Exception:
+            pass
+        time.sleep(1)
+    camera_wifi_off(rover_ip)
+    sys.exit("The camera did not join the WiFi within 60 s. Check the camera's wire and the battery, then try again.")
+
+
+def camera_wifi_off(rover_ip):
+    try:
+        urllib.request.urlopen(f"http://{rover_ip}/cmd?action=CAM_WIFI_OFF", timeout=6).read()
+        print("Camera WiFi switched off again.", flush=True)
+    except Exception:
+        print("Could not reach the rover to switch the camera's WiFi off. Switch the rover off and on to be sure.", flush=True)
+
+
+ap = argparse.ArgumentParser(description="Collect training photos by hand.")
+ap.add_argument("camera", nargs="?", help="address of a camera that is already on WiFi (normally not needed)")
+ap.add_argument("--rover", default="rover", help="your rover's name (default: rover)")
+args = ap.parse_args()
+ROVER_IP = None
+if args.camera:
+    cam = Camera(args.camera)
+else:
+    ROVER_IP, cam_ip = camera_through_rover(args.rover)
+    cam = Camera(cam_ip)
+for _ in range(10):                     # the camera's web server needs a moment after joining
+    try:
+        cam.pause(True)
+        break
+    except Exception:
+        time.sleep(1)
 
 
 def rover():
     try:
-        return Rover()
+        return Rover(ROVER_IP)
     except Exception:
         return None
 
@@ -201,10 +249,21 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 
+def _closing(*_):
+    raise KeyboardInterrupt        # closing the terminal window counts as Ctrl+C, so the camera's WiFi still goes off
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _closing)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, _closing)
     threading.Thread(target=loop, daemon=True).start()
-    print(f"camera {cam.ip}. Open http://127.0.0.1:{PORT}", flush=True)
+    print(f"Camera ready. Open http://127.0.0.1:{PORT} in your browser. Press Ctrl+C here when you have finished.", flush=True)
     try:
         Server(("127.0.0.1", PORT), H).serve_forever()
+    except KeyboardInterrupt:
+        pass
     finally:
         stop()
+        if ROVER_IP:
+            camera_wifi_off(ROVER_IP)

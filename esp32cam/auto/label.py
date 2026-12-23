@@ -121,7 +121,7 @@ def main():
         if not os.path.isfile(os.path.join(d, "session.json")):
             continue
         out = os.path.join(d, "labels.json")
-        dist = json.load(open(os.path.join(d, "session.json")))["distance_m"]
+        dist = json.load(open(os.path.join(d, "session.json"))).get("distance_m")   # None: a saved run, distance not known
         old = json.load(open(out)) if os.path.exists(out) else {}
         redo = sid in a.redo or "all" in a.redo
         labels = {f: v for f, v in old.items() if v.get("reviewed") or not redo}

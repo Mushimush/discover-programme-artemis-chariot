@@ -120,7 +120,6 @@ ol.do{margin:0;padding-left:22px;display:flex;flex-direction:column;gap:8px;font
     <button id="bh" aria-pressed="true" title="Show or hide the wheels">Wheels</button>
    </div>
    <button id="bu">View from below</button>
-   <button id="bf" aria-pressed="false" title="Show a 5 V step-down converter powering the boards. This is a proposal and has not been tested on a rover yet.">Power fix (preview)</button>
    <button id="bs" aria-pressed="false">Spin</button>
    <button id="br">Reset view</button>
   </div>
@@ -753,7 +752,7 @@ $('#ex').addEventListener('input',e=>exT=+e.target.value);
 tog($('#bw'),v=>showW=v);
 tog($('#bt'),v=>{hid.top=!v;layers()});
 tog($('#bh'),v=>{hid.wheels=!v;layers()});
-tog($('#bf'),setFix);
+
 $('#bu').addEventListener('click',fromBelow);
 tog($('#bl'),v=>{showL=v;labelsEl.style.display=v?'':'none'});
 tog($('#bs'),v=>C.autoRotate=v);
