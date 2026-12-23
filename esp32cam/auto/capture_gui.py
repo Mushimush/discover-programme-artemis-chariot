@@ -258,9 +258,18 @@ if __name__ == "__main__":
     if hasattr(signal, "SIGHUP"):
         signal.signal(signal.SIGHUP, _closing)
     threading.Thread(target=loop, daemon=True).start()
-    print(f"Camera ready. Open http://127.0.0.1:{PORT} in your browser. Press Ctrl+C here when you have finished.", flush=True)
     try:
-        Server(("127.0.0.1", PORT), H).serve_forever()
+        server = None
+        for port in range(PORT, PORT + 10):      # another program may already be using the usual port
+            try:
+                server = Server(("127.0.0.1", port), H)
+                break
+            except OSError:
+                continue
+        if server is None:
+            sys.exit("Could not start the capture page: another program is in the way. Close other terminals and try again.")
+        print(f"Camera ready. Open http://127.0.0.1:{port} in your browser. Press Ctrl+C here when you have finished.", flush=True)
+        server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
