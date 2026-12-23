@@ -3,11 +3,12 @@
 
     python3 tools/doctor.py                    # check the rover and the camera
     python3 tools/doctor.py --watch            # keep checking every 3 seconds
-    python3 tools/doctor.py --rover 192.168.1.50 --camera 192.168.1.51
+    python3 tools/doctor.py --rover rover-3    # a rover with its own name, or an IP address
 
-It asks both boards for their /health report and checks them in the order
+It asks the rover board for its /health report and checks things in the order
 problems should be fixed: power first, then WiFi, then sensors, then the
-wire between the camera and the rover. Fix the first FAIL and run it again.
+wire between the camera and the rover. The camera keeps its WiFi off, so it
+is checked through the rover board. Fix the first FAIL and run it again.
 
 Needs only Python 3, nothing to install. Your computer must be on the same
 WiFi as the rover.
@@ -45,7 +46,12 @@ def fetch_health(hosts):
         if not host:
             continue
         try:
-            return host, json.loads(get(host, "/health"))
+            try:
+                return host, json.loads(get(host, "/health"))
+            except urllib.error.HTTPError:
+                raise
+            except Exception:                      # weak WiFi: one more try, with more time
+                return host, json.loads(get(host, "/health", timeout=8))
         except urllib.error.HTTPError:
             old = old or host
         except Exception:
@@ -145,21 +151,24 @@ def diagnose(rover_host, rover, cam_host, cam):
                         "SCL to SCL (22). SDA and SCL swapped is the usual mistake."))
 
     # ---- 2. Camera board ----
-    if cam is None:
-        if cam_host:
-            out.append((FAIL, f"Camera answers at {cam_host} but has old firmware (no /health)",
-                        "Upload the current esp32cam firmware."))
-        elif rover is not None and rover.get("run", {}).get("active"):
-            secs = rover["run"].get("seconds", 0)
-            out.append((INFO, f"Camera is in run mode: its WiFi is off while the rover drives ({secs} s so far)",
-                        "This is normal. It comes back when the rover reaches the target or the time limit runs out. "
-                        "To stop early, press STOP on the rover page."))
+    # The camera keeps its WiFi off unless someone asks for its pictures, so it is
+    # judged through the rover board, which hears it over the wire.
+    link = rover.get("cam_link", {}) if rover is not None else {}
+    net = rover.get("cam_net", {}) if rover is not None else {}
+    if rover is not None:
+        if link.get("alive"):
+            out.append((OK, "Camera is powered and talking to the rover over the wire", ""))
+            if link.get("camera_reset_reason") == "BROWNOUT":
+                out.append((WARN, "The camera's last restart was a power dip (brownout)",
+                            "Check the camera's 5V and GND wires and the battery voltage (7.4 V or more)."))
+        if net.get("wanted"):
+            ip = net.get("ip", "-")
+            out.append((INFO, "Camera WiFi is switched on" + (f" (camera at {ip})" if ip not in ("-", "", None) else ", still connecting"),
+                        "It switches off again when the capture tool is closed."))
         else:
-            out.append((FAIL, "Camera not found on the WiFi",
-                        "Check the camera's 5V and GND wires. The camera needs a steady 5 V: "
-                        "if it only works from its own USB cable, the rover's 5 V supply is too weak."))
-    else:
-        out.append((OK, f"Camera found at {cam_host} (firmware built {cam.get('firmware')})", ""))
+            out.append((INFO, "Camera WiFi is off. This is normal: it is only on while you capture training photos.", ""))
+    if cam is not None:
+        out.append((OK, f"Camera also answers on WiFi at {cam_host} (firmware built {cam.get('firmware')})", ""))
         check_power("Camera", cam, out)
         check_wifi("Camera", cam, out)
         c = cam.get("camera", {})
@@ -177,10 +186,8 @@ def diagnose(rover_host, rover, cam_host, cam):
         good, bad, plain = link.get("good", 0), link.get("bad", 0), link.get("no_checksum", 0)
         wire = "Check the signal wire from camera pin IO14 to the S pin of io16 on the rover board, and that both boards share GND."
         if not link.get("alive"):
-            if cam is None:
-                out.append((FAIL, "Rover hears nothing from the camera", "Fix the camera first (above), then run this again."))
-            else:
-                out.append((FAIL, "Camera is running, but the rover hears nothing from it", wire))
+            out.append((FAIL, "Rover hears nothing from the camera",
+                        "Check the camera's 5V and GND wires first: the camera needs a steady 5 V. Then: " + wire))
         elif good == 0 and plain > 0:
             out.append((WARN, "Camera link works, but the camera has older firmware (no checksums)", "Upload the current esp32cam firmware."))
         elif bad > 5 and bad > 0.05 * (good + bad):
@@ -188,17 +195,21 @@ def diagnose(rover_host, rover, cam_host, cam):
                         wire + " Keep it away from the motor wires."))
         else:
             missed = link.get("heartbeats_missed", 0)
-            out.append((OK, f"Camera link works ({good} messages received, {bad} damaged, {missed} missed)", ""))
+            out.append((OK, f"Camera link works ({good} messages received, {bad} damaged)", ""))
+        if link.get("alive") and rover.get("signal", {}).get("failed"):
+            out.append((FAIL, "The rover's START and STOP signals are not reaching the camera",
+                        "The same wire carries them: " + wire))
 
         # ---- 4. What it is doing right now ----
         st = rover.get("state", {})
         if st.get("watchdog_stops"):
             out.append((INFO, f"Safety stop triggered {st['watchdog_stops']} time(s): the wheels stopped because their controller went quiet", ""))
-        mode = "PAUSED: ignoring the camera until you press RESUME" if st.get("paused") else "listening to the camera"
-        out.append((INFO, f"Rover is {mode} (status: {st.get('status')})", ""))
-    if cam is not None:
-        paused = cam.get("state", {}).get("paused")
-        out.append((INFO, "Camera detection is " + ("PAUSED (open /pause?on=0 on the camera to start it)" if paused else "running"), ""))
+        run = rover.get("run", {})
+        if run.get("active"):
+            out.append((INFO, f"A run is going on ({run.get('seconds', 0)} s so far). Press STOP on the rover's page to end it.", ""))
+        else:
+            last = f" Last run: {run.get('result')}, {run.get('seconds', 0)} s." if run.get("result") else ""
+            out.append((INFO, "Rover is waiting. Press START on its page to begin a run." + last, ""))
     return out
 
 
@@ -221,8 +232,10 @@ def report(results):
 
 
 def run_once(a):
-    rover_host, rover = fetch_health([a.rover, cached("rover")])
-    cam_host, cam = fetch_health([a.camera, cached("camera")])
+    name = a.rover if ("." in a.rover or ":" in a.rover) else a.rover + ".local"
+    rover_host, rover = fetch_health([name, cached("rover")])
+    net_ip = (rover or {}).get("cam_net", {}).get("ip")
+    cam_host, cam = fetch_health([a.camera, net_ip if net_ip not in ("-", "", None) else None])
     print(f"Rover doctor  {time.strftime('%H:%M:%S')}")
     return report(diagnose(rover_host, rover, cam_host, cam))
 
@@ -230,7 +243,7 @@ def run_once(a):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rover", default="rover.local", help="rover name or IP address (default rover.local)")
-    ap.add_argument("--camera", default="rover-cam.local", help="camera name or IP address (default rover-cam.local)")
+    ap.add_argument("--camera", default=None, help="camera name or IP address; only needed while the camera's WiFi is switched on")
     ap.add_argument("--watch", action="store_true", help="repeat every 3 seconds until Ctrl-C")
     a = ap.parse_args()
     if not a.watch:
