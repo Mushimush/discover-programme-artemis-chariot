@@ -78,15 +78,15 @@ const char* WIFI_PASSWORD = "YourWiFiPassword";
 #define SETTLE_AFTER_SEARCH_MS 800
 #define SETTLE_AFTER_STEP_MS   350
 #define SETTLE_AFTER_SLOW_MS   1000  // a straight step: the rover starts one side then the other (200 ms each) and stops the same way
-#define CENTER_THRESHOLD_PX            40     // centre zone: within 40 px of the middle (one turn step moves the target about 30 px)
+#include "settings.h"                          // the numbers students may change: MIN_CONFIDENCE_PERCENT and CENTER_ZONE_PX
+#define CENTER_THRESHOLD_PX            CENTER_ZONE_PX  // centre zone: within 40 px of the middle (one turn step moves the target about 30 px)
 
 /* Distance estimation via bounding box size -------------------------------- */
 #define STOP_SIZE_PERCENT              40     // Stop when bbox > 40% of frame (close)
 #define SLOW_SIZE_PERCENT              25     // Slow down when bbox > 25% of frame
 
 /* Detection confidence threshold ------------------------------------------- */
-#define MIN_CONFIDENCE                 0.50   // Ignore detections below 50% confidence
-
+#define MIN_CONFIDENCE                 (MIN_CONFIDENCE_PERCENT / 100.0f)   // set in settings.h
 /* Model view -> camera frame mapping ----------------------------------------
  * The model does NOT see the whole 320x240 frame. The image is centre-cropped
  * to a 240x240 square and shrunk to 96x96, so a model pixel is 2.5 frame pixels
