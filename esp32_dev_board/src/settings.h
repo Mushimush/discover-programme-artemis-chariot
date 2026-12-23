@@ -1,13 +1,16 @@
 // ============================================================================
 // ROVER SETTINGS - the numbers you may change
 // ============================================================================
-// This is the only file you need to open to change how the rover drives.
+// THE EASY WAY: you do not need this file. Open the rover's control page, click
+// "Settings" at the bottom, move a slider and press Apply. No upload is needed.
 //
-// How to change a setting:
+// The numbers below are the "normal" values: the ones the rover starts with,
+// and the ones that the "Back to normal" button on the page returns to.
+// Change them here only if you want different normal values. Then:
 //   1. Change ONE number below. Keep it inside the "Try" range.
 //   2. Press Ctrl+S (on a Mac: Cmd+S) to save.
 //   3. Upload to the ESP32 Dev Board (Doc 5, Steps 5.1 to 5.3).
-//   4. Test the rover. If it is worse than before, put the old number back.
+//   4. On the control page, click Settings, then "Back to normal".
 //
 // A line that starts with // is a note for people. The board ignores it.
 // If a number is outside its range, the upload stops and tells you which one.
