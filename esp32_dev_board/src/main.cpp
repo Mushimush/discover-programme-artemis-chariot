@@ -142,7 +142,9 @@ int ARC_MS     = TURN_STEP_MS;   // one lining-up step when following the camera
 int ARC_OUTER  = 255;   // power of the outer side during that curve
 int ARC_INNER  = 0;     // power of the inner side (lower = tighter curve)
 int SEARCH_MODE   = 1;   // 1 = search by a forward curve then a backward curve (turns without the wheels scrubbing), 0 = turn on the spot
-int SEARCH_ARC_MS = SEARCH_STEP_MS; // length of each of those two curves
+int SEARCH_ARC_MS = SEARCH_STEP_MS;
+int OBSTACLE_CM = OBSTACLE_DISTANCE_CM;   // these two start from settings.h and can be changed on the page (Settings)
+int TARGET_CM   = TARGET_DISTANCE_CM; // length of each of those two curves
 int LEFT_SCALE  = 100;  // percent of power the left side gets: lower it if the rover pulls to the right
 int RIGHT_SCALE = 100;  // same for the right side
 // The two sides are not equally strong, and a motor at reduced power may not start
@@ -290,6 +292,8 @@ void setupCamSignals();
 void requestCamSignal(uint8_t what);
 void serviceCamSignal();
 void handleRoot();
+void loadStudentSettings();
+void handleTune();
 void handleCommand();
 void handleStatus();
 void handleLog();
@@ -373,6 +377,7 @@ void setup() {
     prefs.begin("rover", false);
     bootCount = prefs.getUInt("boots", 0) + 1;
     prefs.putUInt("boots", bootCount);
+    loadStudentSettings();
 
     // ToF sensor
 #if USE_TOF_SENSOR
@@ -441,6 +446,7 @@ void setupWebServer() {
     server.on("/tof", handleTof);
     server.on("/health", handleHealth);
     server.on("/set", handleSet);
+    server.on("/tune", handleTune);
     server.on("/drive", handleDrive);
     server.on("/pwrlog", handlePwrLog);
     server.on("/detlog", handleDetLog);
@@ -1003,6 +1009,15 @@ summary{cursor:pointer;color:#9aa3b8;font-size:13px;text-transform:uppercase;let
 .spinner{width:34px;height:34px;border-radius:50%;border:4px solid #2f3650;border-top-color:#8ab4ff;animation:sp 0.9s linear infinite}
 textarea{width:100%;height:90px;margin-top:8px;background:#0d0f16;color:#c3cada;border:1px solid #2a2f40;border-radius:6px;font-size:11px;display:none}
 a{color:#8ab4ff;font-size:13px}
+.set{margin:14px 0 4px}
+.set b{display:block;color:#e6e9f2;font-size:15px;font-weight:normal}
+.set small{display:block;color:#9aa3b8;font-size:13px;line-height:1.35;margin:2px 0 6px}
+.set .row{display:flex;align-items:center;gap:10px}
+.set input{flex:1;accent-color:#8ab4ff}
+.set output{min-width:64px;text-align:right;color:#e6e9f2;font-size:15px}
+#setnote{font-size:13px;color:#9aa3b8;margin:10px 0}
+#setmsg{font-size:14px;margin-top:10px;min-height:20px}
+#setmsg.good{color:#7be495}#setmsg.warn{color:#f0b429}#setmsg.bad{color:#ff8a84}
 </style>
 </head>
 <body>
@@ -1042,6 +1057,24 @@ a{color:#8ab4ff;font-size:13px}
 <div id="c_cam" class="chk wait"><span class="dot"></span><span></span></div>
 <button onclick="report()">Copy report for the teacher</button>
 <textarea id="rep" readonly></textarea>
+</details>
+</div>
+
+<div class="card">
+<details id="setdet"><summary>Settings</summary>
+<div id="setnote">Move a slider, press Apply, then run the rover again to see what changes. The rover remembers your settings when it is switched off. “ms” means milliseconds: thousandths of a second.</div>
+<div class="set"><b>Search step</b><small>How far the rover turns in one step while it looks for the rocket. Bigger: it looks around faster, but can turn past a rocket that is far away.</small>
+<div class="row"><input type="range" id="s_search" step="10" oninput="show('search')"><output id="o_search"></output></div></div>
+<div class="set"><b>Turn step</b><small>How far the rover turns to face the rocket when it sees it to one side. Bigger: larger corrections. Too big and it swings from side to side.</small>
+<div class="row"><input type="range" id="s_turn" step="10" oninput="show('turn')"><output id="o_turn"></output></div></div>
+<div id="tofsets" style="display:none">
+<div class="set"><b>Keep away from obstacles</b><small>While it searches, the rover turns away from anything nearer than this. Needs the distance sensor.</small>
+<div class="row"><input type="range" id="s_obstacle" step="1" oninput="show('obstacle')"><output id="o_obstacle"></output></div></div>
+<div class="set"><b>Stop in front of the rocket</b><small>When the camera sees the rocket and the sensor measures less than this, the rover stops. Needs the distance sensor.</small>
+<div class="row"><input type="range" id="s_stop" step="1" oninput="show('stop')"><output id="o_stop"></output></div></div>
+</div>
+<div style="display:flex;gap:10px;margin-top:14px"><button id="applybtn" onclick="applySets()" style="background:#2e9e52;font-weight:bold">Apply</button><button onclick="resetSets()">Back to normal</button></div>
+<div id="setmsg"></div>
 </details>
 </div>
 
@@ -1089,6 +1122,7 @@ function loadStory(){fetch('/detlog').then(function(x){return x.text();}).then(s
 function tick(){
   getJ('/health',4000).then(function(h){
     H=h; lostSince=0;
+    $('tofsets').style.display=(h.tof&&h.tof.ok)?'':'none';   // the two distance settings only show when a distance sensor is working
     if(first){first=false;$('title').textContent='Rover: '+h.name;if(!h.run.active)loadStory();
       // Opened by name (rover.local)? Carry on by number. Looking the name up can take
       // 5 s every time on some laptops, which made this page think the rover was gone.
@@ -1176,11 +1210,68 @@ function report(){
   t.value='ROVER REPORT\n'+JSON.stringify(H)+'\n\nLAST RUN\n'+lastStory;
   t.select();try{document.execCommand('copy');}catch(e){}
 }
+var UNIT={search:' ms',turn:' ms',obstacle:' cm',stop:' cm'}, SETS=null;
+function msg(cls,t){var e=$('setmsg');e.className=cls;e.textContent=t;}
+function label(k){var v=$('s_'+k).value;$('o_'+k).textContent=v+UNIT[k]+(SETS&&+v===SETS[k].normal?' (normal)':'');}
+function show(k){label(k);var ch=false;for(var q in SETS)if(+$('s_'+q).value!==SETS[q].v)ch=true;
+  if(ch)msg('warn','Not applied yet. Press Apply to send your settings to the rover.');else msg('','');}
+function fillSets(d){SETS=d;for(var k in d){var e=$('s_'+k);e.min=d[k].lo;e.max=d[k].hi;e.value=d[k].v;label(k);}}
+function loadSets(){fetch('/tune').then(function(r){return r.json();}).then(function(d){fillSets(d);msg('','');}).catch(function(){});}
+function sendSets(q,done){fetch('/tune?'+q).then(function(r){
+    if(r.status===409){msg('bad','The rover is running. Press STOP first, then try again.');return;}
+    return r.json().then(function(d){fillSets(d);msg('good',done+' at '+clock(Date.now())+'. The rover uses these settings from the next START.');});
+  }).catch(function(){msg('bad','Not applied: this page has lost the rover. Try again in a moment.');});}
+function applySets(){var q=[];for(var k in SETS)q.push(k+'='+$('s_'+k).value);sendSets(q.join('&'),'Applied');}
+function resetSets(){sendSets('reset=1','Back to normal');}
+$('setdet').addEventListener('toggle',function(){if(this.open)loadSets();});
 setInterval(tick,1000);tick();
 </script>
 </body>
 </html>
 )rawliteral";
+
+// ----- SETTINGS ON THE STUDENT PAGE -----
+// The four numbers students may change, with the same ranges as settings.h. The
+// page's Settings section reads and writes them through /tune. They are kept in
+// the board's memory, so they survive switching off; "Back to normal" forgets
+// them and returns to the values written in settings.h.
+struct StudentSetting { const char* key; int* value; int normal; int lo; int hi; };
+static StudentSetting STUDENT_SETTINGS[] = {
+    { "search",   &SEARCH_ARC_MS, SEARCH_STEP_MS,       120, 240 },
+    { "turn",     &ARC_MS,        TURN_STEP_MS,         100, 200 },
+    { "obstacle", &OBSTACLE_CM,   OBSTACLE_DISTANCE_CM,  10,  40 },
+    { "stop",     &TARGET_CM,     TARGET_DISTANCE_CM,     5,  20 },
+};
+void loadStudentSettings() {
+    for (StudentSetting &t : STUDENT_SETTINGS)
+        *t.value = constrain(prefs.getInt(t.key, t.normal), t.lo, t.hi);
+    if (TARGET_CM >= OBSTACLE_CM) { OBSTACLE_CM = OBSTACLE_DISTANCE_CM; TARGET_CM = TARGET_DISTANCE_CM; }
+}
+// /tune lists the settings; /tune?search=200 changes one and saves it;
+// /tune?reset=1 puts every one back to normal. Refused while the rover is running.
+void handleTune() {
+    lastWebContactMs = millis();
+    const bool change = server.hasArg("reset") || server.hasArg("search") || server.hasArg("turn") || server.hasArg("obstacle") || server.hasArg("stop");
+    if (change && runActive) { server.send(409, "text/plain", "The rover is running. Press STOP first."); return; }
+    if (server.hasArg("reset")) {
+        for (StudentSetting &t : STUDENT_SETTINGS) { *t.value = t.normal; prefs.remove(t.key); }
+    } else {
+        for (StudentSetting &t : STUDENT_SETTINGS) {
+            if (!server.hasArg(t.key)) continue;
+            int v = constrain(server.arg(t.key).toInt(), t.lo, t.hi);
+            // the stop distance must stay below the obstacle distance
+            if (!strcmp(t.key, "stop") && v >= OBSTACLE_CM) v = OBSTACLE_CM - 1;
+            if (!strcmp(t.key, "obstacle") && v <= TARGET_CM) v = TARGET_CM + 1;
+            *t.value = v; prefs.putInt(t.key, v);
+        }
+    }
+    String j = "{";
+    for (StudentSetting &t : STUDENT_SETTINGS) {
+        if (j.length() > 1) j += ",";
+        j += "\"" + String(t.key) + "\":{\"v\":" + String(*t.value) + ",\"normal\":" + String(t.normal) + ",\"lo\":" + String(t.lo) + ",\"hi\":" + String(t.hi) + "}";
+    }
+    server.send(200, "application/json", j + "}");
+}
 
 void handleRoot() {
     lastWebContactMs = millis();
@@ -1603,7 +1694,7 @@ void processCommand(String cmd, Source src) {
     else if (cmd == "SEARCH" || cmd == "SPIN" || cmd == "SEARCH_RIGHT") {
         if (tofAvailable) {
             int dist = readTofCm();
-            if (dist > 0 && dist < OBSTACLE_DISTANCE_CM) {
+            if (dist > 0 && dist < OBSTACLE_CM) {
                 turnLeft();
                 delay(PULSE_DURATION * 2);
                 stopMotors();
@@ -1627,7 +1718,7 @@ void processCommand(String cmd, Source src) {
     else if (cmd == "SEARCH_LEFT") {
         if (tofAvailable) {
             int dist = readTofCm();
-            if (dist > 0 && dist < OBSTACLE_DISTANCE_CM) {
+            if (dist > 0 && dist < OBSTACLE_CM) {
                 turnRight();
                 delay(PULSE_DURATION * 2);
                 stopMotors();
@@ -1708,13 +1799,13 @@ void forward() {
     if (nextDuty < 0) nextDuty = DUTY_DRIVE;
     if (tofAvailable) {
         int dist = readTofCm();
-        if (isTrackingTarget && dist > 0 && dist < TARGET_DISTANCE_CM) {
+        if (isTrackingTarget && dist > 0 && dist < TARGET_CM) {
             Serial.println("TARGET REACHED!");
             stopMotors();
             currentStatus = "TARGET_REACHED";
             return;
         }
-        if (!isTrackingTarget && dist > 0 && dist < OBSTACLE_DISTANCE_CM) {
+        if (!isTrackingTarget && dist > 0 && dist < OBSTACLE_CM) {
             Serial.println("WALL BLOCKED!");
             stopMotors();
             currentStatus = "WALL_BLOCKED";
@@ -1828,7 +1919,7 @@ void setMotors(bool leftFwd, bool leftBwd, bool rightFwd, bool rightBwd) {
 
 bool isObstacleAhead() {
     int distCm = readTofCm();
-    return (distCm > 0 && distCm < OBSTACLE_DISTANCE_CM);
+    return (distCm > 0 && distCm < OBSTACLE_CM);
 }
 
 // Distance ahead in cm, or -1 if the sensor is missing or did not answer.
