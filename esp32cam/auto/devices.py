@@ -121,7 +121,7 @@ class Camera:
 class Rover:
     """HTTP control. These commands work even while the rover is PAUSED;
     pause only blocks the camera's serial commands."""
-    PULSE_MS = 100  # firmware PULSE_DURATION for TURN_LEFT/TURN_RIGHT
+    PULSE_MS = 520  # one TURN_LEFT/TURN_RIGHT from the web: a forward curve then a backward curve (rover firmware, 2026-12-21)
 
     def __init__(self, ip=None):
         self.ip = ip or find("rover")
@@ -144,7 +144,8 @@ class Rover:
             return None
 
     def turn(self, direction="RIGHT", pulses=1, gap=0.05):
-        """Spin on the spot in 100 ms pulses (each pulse self-stops)."""
+        """Turn without travelling: each pulse is a forward curve then a backward curve, and stops by itself.
+        (The rover no longer spins on the spot: that pulled the battery down and restarted the boards.)"""
         for _ in range(pulses):
             self.cmd(f"TURN_{direction}")
             time.sleep(gap)

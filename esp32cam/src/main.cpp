@@ -13,11 +13,14 @@
  * ============================================================
  */
 
+#include "mbedtls/base64.h"
 #include <Arduino.h>
+#include "soc/gpio_struct.h"
 #include <rover-rocket-detector_inferencing.h>
 #include "edge-impulse-sdk/dsp/image/image.hpp"
 #include "esp_camera.h"
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <esp_http_server.h>
 #include <ArduinoOTA.h>
 #include <Preferences.h>
@@ -69,7 +72,13 @@ const char* WIFI_PASSWORD = "YourWiFiPassword";
 #define FRAME_HEIGHT                   240
 #define FRAME_CENTER_X                 160    // Center of 320px width
 #define FRAME_CENTER_Y                 120    // Center of 240px height
-#define CENTER_THRESHOLD_PX            20     // ±20px deadzone for "centered"
+// How long the camera waits after sending a move before it takes the next photo.
+// These must be longer than the rover's moves (a search step is two curves of about
+// 280 ms each; a turn or forward step is about 250 ms), or the photo is blurred.
+#define SETTLE_AFTER_SEARCH_MS 800
+#define SETTLE_AFTER_STEP_MS   350
+#define SETTLE_AFTER_SLOW_MS   1000  // a straight step: the rover starts one side then the other (200 ms each) and stops the same way
+#define CENTER_THRESHOLD_PX            40     // centre zone: within 40 px of the middle (one turn step moves the target about 30 px)
 
 /* Distance estimation via bounding box size -------------------------------- */
 #define STOP_SIZE_PERCENT              40     // Stop when bbox > 40% of frame (close)
@@ -180,6 +189,51 @@ String lastKnownDirection = "RIGHT"; // Last known direction of object (for smar
 #define CENTERED_THRESHOLD 3   // Need 3 consecutive centered detections
 #define SLOW_THRESHOLD 10      // Need 10 slow movements toward object
 #define NO_DETECTION_THRESHOLD 3  // Need 3 consecutive misses before SEARCH
+// "Close enough" from how big the target looks. The model's box is always one or
+// two 20 px squares, so the camera measures the target itself: starting at the
+// model's point it collects the joined-up bright area (the rocket's white body)
+// and takes its height. Pictures from real runs, 2026-12-22: 20 px high at about
+// 1 m, 120 px high at about 10 cm.
+#define ARRIVE_BODY_H       80    // bright body this tall (px of 240): arrived
+#define ARRIVE_LOST_BODY_H  45    // last seen this tall, then lost: it has left the picture because it is so near
+#define BODY_MIN_CELLS      120   // 4x4 px cells: a real close-up body is hundreds of cells...
+#define BODY_MAX_CELLS      1400  // ...but not a large part of the picture (that is sky, a wall or a pot, not the target)
+#define BODY_MIN_FILL_PERCENT 65  // the body fills its outline (about 80 %); a straggly bright area does not
+bool bodyTouchesTop = false, bodyTouchesBothSides = false;   // a bright area reaching the top or both sides is background
+int missesSinceSeen = 0;          // pictures in a row without the target
+// The rocket's body is about as wide as it is tall (132 x 124 px in a close-up). A
+// bright area much wider than tall is the body run together with something bright
+// beside it (floor glare, a white pot): run of 2026-12-22 ended early on 248 x 124.
+#define BODY_MAX_W_PERCENT  150   // width may be at most 150 % of the height
+// When the rover has arrived (about 10 cm away) it takes one last short step
+// forward, so that it ends about 5 cm from the target, and then stops for good.
+#define FINAL_NUDGE 1
+bool pendingGoal = false;         // the last step has been sent: the next picture ends the run
+// The better distance measure: the rocket's lime-green feet. The camera counts the
+// lime pixels just below the model's point. Unlike the bright body, this does not
+// depend on what is behind the rocket (a white pot behind it defeats the body
+// measure). Counts from real runs, 2026-12-22: 5-70 at 1.5 m to 0.5 m, 160-520
+// one or two steps out, 1350-2140 at about 10 cm. Things mistaken for the rocket
+// (pots, chair, floor) count 0.
+#define ARRIVE_LIME        1000   // lime pixels: arrived (about 10 cm)
+// Lost after it had been this near: arrived. In shade the feet count far less than
+// in sun (about 170 at 5 cm in one run), and from about 20 cm the rocket often
+// slides to the edge of the picture where the model cannot see it. So what counts
+// is the highest count reached on this approach, not the last one.
+#define ARRIVE_LOST_LIME    120
+int maxLime = 0;                  // highest lime count since the rover locked on
+// The third sign of arriving. At 5-10 cm the rocket's feet drop below the picture
+// and the model no longer recognises the huge body, so everything above goes
+// quiet. In every recorded run, a rocket that vanished straight after a forward
+// step, following a steady approach, was 5-10 cm away. The lime count (the feet
+// were seen at some point) keeps this from firing on a pot or a chair.
+#define ARRIVE_LOST_STEPS    3    // forward steps made on this approach
+#define ARRIVE_LOST_MIN_LIME 30   // highest lime count reached on this approach
+bool lastMoveForward = false;     // the last move sent was a forward step, not a turn
+int limeCount = 0, lastLime = 0, lastSeenX = 160, lastSeenY = 120;
+int arriveStreak = 0;             // pictures in a row that say "arrived"; two are needed
+int lastBodyH = 0;                // body height in the last picture that showed the target
+int bodyW = 0, bodyH = 0, bodyCells = 0;
 
 // WiFi streaming
 httpd_handle_t stream_httpd = NULL;   // port 81
@@ -227,6 +281,9 @@ h3{margin:0 0 10px;color:#888;font-weight:normal}
 <canvas id="overlay" width="320" height="240"></canvas>
 </div>
 <div id="info">Waiting for detection...</div>
+<p><button id="runbtn" onclick="startRun()" style="font-size:16px;padding:10px 18px">Start run</button>
+<button id="stopbtn" onclick="stopRover()" style="font-size:16px;padding:10px 18px;margin-left:10px;background:#d32f2f;color:#fff;border:0">STOP rover</button></p>
+<div id="runinfo" style="max-width:340px;color:#ccc;font-size:14px;line-height:1.4"></div>
 <script>
 document.getElementById('stream').src=location.protocol+'//'+location.hostname+':81/stream';
 const canvas=document.getElementById('overlay');
@@ -268,6 +325,32 @@ function draw(){
 }
 setInterval(fetchDet,200);
 draw();
+// Run mode: the camera switches its WiFi off while the rover drives, so this page
+// goes quiet for the length of the run and picks up again when the camera is back.
+const runinfo=document.getElementById('runinfo');let wasAway=false;
+async function startRun(){
+  try{await fetch('/run?start=1');}catch(e){}
+  wasAway=true;
+  document.getElementById('runbtn').disabled=true;document.getElementById('runbtn').textContent='Run in progress';
+  runinfo.textContent='Run started. The camera switches its WiFi off while the rover drives, so this picture stops. It comes back when the rover reaches the target, or after 3 minutes. Press STOP rover to stop the wheels at any time.';
+}
+// STOP goes straight to the rover board, which keeps its WiFi on during a run.
+// (The camera cannot be reached while its own WiFi is off.)
+function stopRover(){
+  fetch('http://rover.local/cmd?action=STOP',{mode:'no-cors'}).catch(function(){});
+  runinfo.textContent='STOP sent to the rover. The wheels stop now; the camera picture comes back when the 3 minutes are up, or sooner if you switch the rover off and on.';
+}
+async function pollRun(){
+  try{
+    const r=await fetch('/run');const j=await r.json();
+    if(j.running||j.starting)return;
+    document.getElementById('runbtn').disabled=false;document.getElementById('runbtn').textContent='Start run';
+    if(wasAway){wasAway=false;document.getElementById('stream').src=location.protocol+'//'+location.hostname+':81/stream?'+Date.now();}
+    const words={goal:'the rover reached the target',time_limit:'the time limit ran out',none:''};
+    runinfo.textContent=j.last_result==='none'?'Press Start run when the rover is in place.':'Last run: '+(words[j.last_result]||j.last_result)+' ('+j.last_seconds+' s).';
+  }catch(e){}
+}
+setInterval(pollRun,4000);pollRun();
 </script>
 </body>
 </html>
@@ -324,7 +407,28 @@ static int ei_camera_get_data(size_t offset, size_t length, float *out_ptr);
 // New functions for centering and motor control
 void setupMotors(void);
 ObjectPosition calculateObjectPosition(ei_impulse_result_bounding_box_t bb);
+uint32_t detFrame = 0;            // number of the picture being judged (the first field of every DET line)
+// The pictures of the last run, kept in memory so that they can be looked at after
+// the run (/runframe). The newest RUNPIC_SLOTS pictures are kept.
+#define RUNPIC_SLOTS 70
+#define RUNPIC_MAX   14000
+struct RunPic { uint32_t frame; uint32_t ms; uint16_t len; };
+RunPic runPics[RUNPIC_SLOTS];
+uint8_t *runPicData = NULL;       // RUNPIC_SLOTS * RUNPIC_MAX bytes of PSRAM
+uint32_t runPicCount = 0;         // pictures stored in this run (may exceed the slots)
+// The picture shown on the rover's page after an arrival is the last one in which the
+// rocket was recognised (the very last pictures are too close to show anything).
+int32_t curPicIdx = -1;           // number of the stored picture being judged now, -1 if it was not stored
+int32_t lastSeenPicIdx = -1;      // number of the last stored picture with the rocket in it, -1 if none
+extern uint32_t runStartMs;
+extern bool runMode, wifiIsOff;
+#ifndef CAM_WIFI_AT_START
+#define CAM_WIFI_AT_START 0       // 0: WiFi off until the rover board asks (see "THE WIRE TO THE ROVER IS TWO-WAY")
+#endif
+extern bool radioOn, wifiWanted, wifiEverStarted;
+bool runKeepAll = false;          // /run?...&keepall=1: keep every picture (for collecting training photos)
 ObjectPosition positionFromFramePoint(int cx, int cy);
+int countLime(int cx, int cy);
 String generateNavigationCommand(ObjectPosition pos, int scaled_w, int scaled_h);
 void executeMotorCommand(String command);
 void stopAllMotors(void);
@@ -341,6 +445,9 @@ esp_err_t capture_handler(httpd_req_t *req);
 esp_err_t pause_handler(httpd_req_t *req);
 esp_err_t health_handler(httpd_req_t *req);
 void sendToRover(const String &payload, bool isCommand = true);
+void setupRoverSignals(void);
+void startRadio(void);
+void stopRadio(void);
 void serviceLink(void);
 const char* resetReasonName(esp_reset_reason_t r);
 
@@ -351,6 +458,7 @@ void setup()
 {
     Serial.begin(115200);
     Serial2.begin(4800, SERIAL_8N1, -1, 14);  // RX=disabled, TX=GPIO14 (to ESP32 Rover)
+    setupRoverSignals();
     delay(3000);  // Longer delay to let power stabilize
 
     Serial.println("\n========================================");
@@ -371,6 +479,7 @@ void setup()
     model_buf    = (uint8_t*)ps_malloc(frame_bytes);
     tin_excess   = (uint8_t*)ps_malloc(TargetVerifier::excessBytes(FRAME_WIDTH, FRAME_HEIGHT));
     tin_queue    = (uint32_t*)ps_malloc(TargetVerifier::queueBytes(FRAME_WIDTH, FRAME_HEIGHT));
+    runPicData   = (uint8_t*)ps_malloc((size_t)RUNPIC_SLOTS * RUNPIC_MAX);
     if (!snapshot_buf || !model_buf || !tin_excess || !tin_queue) {
         Serial.println("ERR: Failed to allocate image buffers (is PSRAM enabled?)");
     }
@@ -400,8 +509,11 @@ void setup()
     inferencePaused = prefs.getBool("paused", true);
     Serial.printf("Detection is %s (change with /pause?on=0|1)\n", inferencePaused ? "PAUSED" : "ON");
 
-    // Connect to WiFi
-    if (connectWiFi()) {
+    // Connect to WiFi (only in the old photo-first setup; see CAM_WIFI_AT_START)
+    wifiWanted = CAM_WIFI_AT_START;
+    if (!CAM_WIFI_AT_START) {
+        Serial.println("WiFi stays OFF until the rover board asks for it (Show camera view on the rover page)");
+    } else if ((radioOn = wifiEverStarted = true), connectWiFi()) {
         setupOTA();
         netServicesStarted = true;
         // Start stream server
@@ -468,11 +580,234 @@ void sendToRover(const String &payload, bool isCommand) {
  *          - If WiFi was down at power-up or drops later, keep asking for it and
  *            start the web pages as soon as it is there.
  */
+// Timed "radio off" window, started by /wifi?off=SECONDS (add &run=1 to also run
+// detection for that time). Used to find out whether the camera's WiFi is what
+// pulls its supply down while the rover drives. Nothing is saved: a restart
+// always comes back with WiFi on.
+uint32_t wifiOffAtMs = 0, wifiOffUntilMs = 0, wifiOffSeconds = 0;
+bool wifiIsOff = false, wifiOffRun = false, pausedBeforeWifiOff = true;
+uint32_t wifiOffWindows = 0;
+
+// RUN MODE. The camera has two ways of working and they are never mixed:
+//   photo mode (always after power-on): WiFi on, for the picture page and photos
+//   run mode: WiFi OFF, detection on, the rover drives itself
+// Measured 2026-12-21: on one battery the camera restarts when its radio is on
+// while the motors run, and never did with the radio off. A run starts from the
+// button on the camera's page (/run?start=1) and ends when the target is reached
+// or after RUN_LIMIT_S; then WiFi comes back and detection pauses. Nothing is
+// saved, so switching the rover off and on always returns to photo mode.
+#define RUN_LIMIT_S 180
+
+// THE WIRE TO THE ROVER IS TWO-WAY. The camera sends its lines on it as before.
+// The rover board answers by holding the same wire LOW for a set time, which no
+// camera line can do (the longest LOW in a line is 2 ms):
+//   about 200 ms = START a run      about 400 ms = STOP the run
+//   about 600 ms = camera WiFi ON   about 800 ms = camera WiFi OFF
+//   about 1000 ms = send the arrival picture again
+// Both boards only ever pull the wire low or let go of it (open drain, with a
+// pull-up), so they can never push against each other.
+// With this the camera does not need WiFi to be told to start, so in class its
+// radio stays off: nothing to wait for after switching on, and no WiFi start-up
+// surge on a tired battery. CAM_WIFI_AT_START 1 gives the old behaviour.
+#define ROVER_WIRE_PIN 14
+enum { SIG_NONE = 0, SIG_START, SIG_STOP, SIG_WIFI_ON, SIG_WIFI_OFF, SIG_PICTURE };
+volatile uint8_t roverSignal = SIG_NONE;
+volatile uint32_t roverSignalsSeen = 0, roverSignalsOdd = 0;
+bool radioOn = false, wifiWanted = false, wifiEverStarted = false, runStoppedByHand = false;
+uint32_t netLastSentMs = 0;
+
+static void roverWireTask(void *) {
+    uint32_t lowSince = 0;
+    for (;;) {
+        const bool low = gpio_get_level((gpio_num_t)ROVER_WIRE_PIN) == 0;
+        const uint32_t now = millis();
+        if (low) { if (!lowSince) lowSince = now ? now : 1; }
+        else if (lowSince) {
+            const uint32_t held = now - lowSince; lowSince = 0;
+            if (held >= 120) {
+                uint8_t sig = held < 300 ? SIG_START : held < 500 ? SIG_STOP : held < 700 ? SIG_WIFI_ON : held < 900 ? SIG_WIFI_OFF : held < 1150 ? SIG_PICTURE : SIG_NONE;
+                if (sig) { roverSignal = sig; roverSignalsSeen++; } else roverSignalsOdd++;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+}
+
+// THE ARRIVAL PICTURE, SENT DOWN THE WIRE. When a run ends at the target the camera
+// takes one picture, shrinks it to 160x120, and sends it to the rover board as text
+// lines on the same wire as everything else, so the rover's page can show what the
+// camera sees without the camera's WiFi ever switching on:
+//   PIC|id|bytes|lines      then  P|line number|60 bytes as base64  ...  then  PICEND|id
+// Every line carries the usual checksum. If one is damaged the rover board asks for
+// the whole picture again (the 1000 ms signal). At 4800 baud it takes about 5-8 s.
+#define ARRIVAL_PIC_MAX 5400
+#define ARRIVAL_PIC_TARGET 2600          // bytes: about 6 s on the wire
+#define ARRIVAL_PIC_LINE_BYTES 60
+uint8_t *arrivalRgb = NULL;            // 160x120 RGB565 work buffer (PSRAM)
+uint8_t *arrivalJpg = NULL; size_t arrivalJpgLen = 0; uint32_t arrivalPicId = 0;
+bool arrivalPicPending = false, arrivalPicResend = false, arrivalPicFresh = true;
+
+bool takeArrivalPicture(void) {
+    if (!arrivalRgb) arrivalRgb = (uint8_t*)ps_malloc(160 * 120 * 2);
+    if (!arrivalRgb) return false;
+    bool ok = false;
+    // After a run: the last stored picture with the rocket in it, if it is still in memory.
+    if (runPicData && lastSeenPicIdx >= 0 && (uint32_t)lastSeenPicIdx < runPicCount && runPicCount - (uint32_t)lastSeenPicIdx <= RUNPIC_SLOTS) {
+        const uint32_t slot = (uint32_t)lastSeenPicIdx % RUNPIC_SLOTS;
+        ok = jpg2rgb565(runPicData + (size_t)slot * RUNPIC_MAX, runPics[slot].len, arrivalRgb, JPG_SCALE_2X);
+    }
+    if (!ok) {                                      // otherwise what the camera sees now
+        camera_fb_t *fb = esp_camera_fb_get();      // the first one may be a picture taken earlier
+        if (fb) esp_camera_fb_return(fb);
+        fb = esp_camera_fb_get();
+        if (!fb) return false;
+        ok = jpg2rgb565(fb->buf, fb->len, arrivalRgb, JPG_SCALE_2X);
+        esp_camera_fb_return(fb);
+    }
+    if (!ok) return false;
+    // The shrinker writes each pixel's two bytes in the opposite order to the one the
+    // JPEG maker reads (seen 2026-12-22: scrambled colours), so swap them.
+    for (int i = 0; i < 160 * 120 * 2; i += 2) { const uint8_t t = arrivalRgb[i]; arrivalRgb[i] = arrivalRgb[i + 1]; arrivalRgb[i + 1] = t; }
+    for (int quality = 45; quality >= 5; quality -= 10) {   // smaller until it fits
+        if (arrivalJpg) { free(arrivalJpg); arrivalJpg = NULL; }
+        arrivalJpgLen = 0;
+        if (!fmt2jpg(arrivalRgb, 160 * 120 * 2, 160, 120, PIXFORMAT_RGB565, quality, &arrivalJpg, &arrivalJpgLen)) return false;
+        if (arrivalJpgLen <= ARRIVAL_PIC_TARGET || quality <= 5) { if (arrivalJpgLen > ARRIVAL_PIC_MAX) return false; arrivalPicId++; return true; }
+    }
+    return false;
+}
+
+void sendArrivalPicture(void) {
+    if (!arrivalJpg || !arrivalJpgLen) { sendToRover("PIC|0|0|0", false); return; }   // no picture: say so
+    const int lines = (arrivalJpgLen + ARRIVAL_PIC_LINE_BYTES - 1) / ARRIVAL_PIC_LINE_BYTES;
+    sendToRover("PIC|" + String(arrivalPicId) + "|" + String((unsigned)arrivalJpgLen) + "|" + String(lines), false);
+    Serial2.flush();
+    unsigned char b64[ARRIVAL_PIC_LINE_BYTES * 4 / 3 + 8];
+    for (int i = 0; i < lines; i++) {
+        const size_t off = (size_t)i * ARRIVAL_PIC_LINE_BYTES;
+        const size_t n = min((size_t)ARRIVAL_PIC_LINE_BYTES, arrivalJpgLen - off);
+        size_t outLen = 0;
+        mbedtls_base64_encode(b64, sizeof(b64), &outLen, arrivalJpg + off, n);
+        b64[outLen] = 0;
+        sendToRover("P|" + String(i) + "|" + String((const char*)b64), false);
+        Serial2.flush();
+        if (roverSignal == SIG_START || roverSignal == SIG_STOP) return;   // a new run matters more than the picture
+    }
+    sendToRover("PICEND|" + String(arrivalPicId), false);
+    Serial2.flush();
+    Serial.printf("Arrival picture sent: %u bytes in %d lines\n", (unsigned)arrivalJpgLen, lines);
+}
+
+void setupRoverSignals(void) {
+    // Open drain + pull-up, input left on so the level can be read back. Setting the
+    // direction disconnects the pin from the serial port, so it is connected again.
+    gpio_set_direction((gpio_num_t)ROVER_WIRE_PIN, GPIO_MODE_INPUT_OUTPUT_OD);
+    gpio_pullup_en((gpio_num_t)ROVER_WIRE_PIN);
+    gpio_matrix_out(ROVER_WIRE_PIN, U2TXD_OUT_IDX, false, false);
+    xTaskCreatePinnedToCore(roverWireTask, "roverwire", 2048, NULL, 3, NULL, 0);
+}
+
+void startRadio(void) {
+    if (radioOn) return;
+    radioOn = true;
+    Serial.println("WiFi ON");
+    if (!wifiEverStarted) { wifiEverStarted = true; WiFi.setHostname(CAM_NAME); WiFi.mode(WIFI_STA); }
+    esp_wifi_start();
+    esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B);
+    WiFi.setSleep(false);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+}
+
+void stopRadio(void) {
+    if (!radioOn) return;
+    radioOn = false;
+    Serial.println("WiFi OFF");
+    esp_wifi_stop();
+}
+
+bool runMode = false;
+uint32_t runStartMs = 0, runGoalSeenMs = 0, runLastSeconds = 0;
+char runLastResult[16] = "none";
+void resetGoalState(void);
+
 void serviceLink(void) {
     if (millis() - linkLastHeartbeatMs >= 1000) {
         linkLastHeartbeatMs = millis();
         sendToRover("HB|" + String(linkSeq++), false);
     }
+
+    // What the rover board asked for by holding the wire low.
+    const uint8_t sig = roverSignal;
+    if (sig) {
+        roverSignal = SIG_NONE;
+        if (sig == SIG_START) {
+            if (runMode) sendToRover("RUN_START", false);          // already running: say so again
+            else if (!wifiIsOff && !wifiOffAtMs) {
+                wifiOffSeconds = RUN_LIMIT_S; runKeepAll = false;
+                runMode = true; wifiOffRun = true; wifiOffAtMs = millis() ? millis() : 1;
+            }
+        } else if (sig == SIG_STOP) {
+            if (runMode && wifiIsOff) { runStoppedByHand = true; wifiOffUntilMs = millis(); }
+            else sendToRover("IDLE", false);                       // nothing to stop: say so
+        } else if (sig == SIG_PICTURE) {
+            if (!runMode) arrivalPicResend = true;
+        } else if (sig == SIG_WIFI_ON) {
+            wifiWanted = true; netLastSentMs = 0;
+            if (!wifiIsOff && !wifiOffAtMs) startRadio();
+        } else if (sig == SIG_WIFI_OFF) {
+            wifiWanted = false; netLastSentMs = 0;
+            if (!wifiIsOff && !wifiOffAtMs) stopRadio();
+        }
+    }
+    // The picture of the target, down the wire (see THE ARRIVAL PICTURE).
+    if ((arrivalPicPending || arrivalPicResend) && !runMode && !wifiOffAtMs) {
+        if (arrivalPicPending || !arrivalJpgLen || arrivalPicFresh) { arrivalPicFresh = false; arrivalPicPending = false; if (!takeArrivalPicture()) arrivalJpgLen = 0; }
+        arrivalPicResend = false;
+        sendArrivalPicture();
+        linkLastHeartbeatMs = millis();
+    }
+    // Tell the rover board whether the camera's WiFi is on and at which address,
+    // so its page can show the camera view without anyone typing an address.
+    if (millis() - netLastSentMs >= 3000 || netLastSentMs == 0) {
+        netLastSentMs = millis() ? millis() : 1;
+        const bool up = radioOn && !wifiIsOff && WiFi.status() == WL_CONNECTED;
+        sendToRover(String("NET|") + (wifiWanted ? "1" : "0") + "|" + (up ? WiFi.localIP().toString() : String("-")), false);
+    }
+
+    if (wifiOffAtMs && !wifiIsOff && (int32_t)(millis() - wifiOffAtMs) >= 0) {
+        wifiOffAtMs = 0; wifiIsOff = true; wifiOffWindows++; runStoppedByHand = false;
+        wifiOffUntilMs = millis() + wifiOffSeconds * 1000UL;
+        if (wifiOffRun) { pausedBeforeWifiOff = inferencePaused; inferencePaused = false; }
+        if (runMode) {
+            resetGoalState();
+            runPicCount = 0; curPicIdx = -1; lastSeenPicIdx = -1;
+            runGoalSeenMs = 0; runStartMs = millis();
+            strcpy(runLastResult, "running");
+            sendToRover("RUN_START", false);      // the rover board un-pauses itself on this
+        }
+        Serial.printf("WiFi OFF for %u s%s\n", wifiOffSeconds, wifiOffRun ? ", detection running" : "");
+        stopRadio();
+    }
+    if (wifiIsOff) {
+        if (runMode && goalReached) {                              // target reached: end the run 2 s later
+            if (!runGoalSeenMs) runGoalSeenMs = millis();
+            else if (millis() - runGoalSeenMs > 2000) wifiOffUntilMs = millis();
+        }
+        if ((int32_t)(millis() - wifiOffUntilMs) < 0) return;      // radio stays off: nothing to keep alive
+        wifiIsOff = false;
+        if (runMode) {
+            runMode = false;
+            inferencePaused = true;
+            runLastSeconds = (millis() - runStartMs) / 1000;
+            const bool byHand = runStoppedByHand && !goalReached;
+            strcpy(runLastResult, goalReached ? "goal" : byHand ? "stopped" : "time_limit");
+            sendToRover(String("RUN_END|") + (goalReached ? "target reached" : byHand ? "stopped by hand" : "time limit"), false);
+            arrivalPicPending = goalReached;
+        } else if (wifiOffRun) inferencePaused = pausedBeforeWifiOff;
+        if (wifiWanted) startRadio();          // only when someone asked for the camera view
+        wifiDownSinceMs = 0; netLastSentMs = 0;
+    }
+    if (!radioOn) return;                      // radio off on purpose: nothing to keep alive
 
     if (WiFi.status() == WL_CONNECTED) {
         wifiDownSinceMs = 0;
@@ -568,6 +903,11 @@ void loop()
     ObjectPosition best_object_pos;
     String navigation_command = "STOP";
 
+    if (pendingGoal) {            // the last short step is done: this is the goal
+        pendingGoal = false;
+        goalReached = true;
+        Serial.println("*** GOAL REACHED - after the last short step ***");
+    }
     // If goal already reached, keep sending GOAL until reset
     if (goalReached) {
         ei_printf("  GOAL REACHED - waiting for reset\n");
@@ -709,25 +1049,55 @@ void loop()
             ei_printf("  Candidate %d/%d - holding still to confirm\n", verifiedStreak, LOCK_FRAMES);
         }
         strncpy(latest_detection.command, navigation_command.c_str(), sizeof(latest_detection.command) - 1);
+        missesSinceSeen = 0;
     } else {
-        verifiedStreak = 0;
+        // The model misses the target in roughly every second picture even when it is
+        // in plain view (recorded run, 2026-12-21), so one miss does not undo a sighting.
+        if (++missesSinceSeen >= 2) verifiedStreak = 0;
     }
     latest_detection.locked = lockedOn;
     strncpy(latest_detection.note, note, sizeof(latest_detection.note) - 1);
 
     if (tin_ix >= 0 && !lockedOn) {
-        // Candidate frame: send nothing (the rover only moves on commands), keep the
-        // miss counter where it is, and re-check on the next frame.
+        // Candidate frame: send nothing (the rover only moves on commands) and look
+        // again. The miss counter starts over, so the search does not resume (and turn
+        // the rover away from what it has just seen) until three pictures in a row
+        // show nothing.
+        noDetectionCount = 0;
+        if (curPicIdx >= 0) lastSeenPicIdx = curPicIdx;
+        sendToRover("DET|" + String(detFrame++) + "|1|" + String(latest_detection.offset_x) + "|" + String(latest_detection.offset_y) + "|" +
+                    String((int)(latest_detection.confidence * 100)) + "|" + String(latest_detection.scaled_w) + "|" +
+                    String(latest_detection.scaled_h) + "|CANDIDATE", false);
         ei_printf("-------------------------\n");
         return;
     }
 
+    if (!found_objects && lockedOn && maxLime >= ARRIVE_LOST_LIME && !goalReached) {
+        // The model often misses the rocket when it is very near. Its feet are still
+        // there to count: if they say "arrived", that is the goal.
+        limeCount = countLime(lastSeenX, lastSeenY);
+        if (limeCount >= ARRIVE_LIME) {
+            Serial.printf("*** GOAL REACHED - model missed it, but lime feet count %d ***\n", limeCount);
+            goalReached = true;
+            sendToRover("GOAL");
+            sendToRover("DET|" + String(detFrame++) + "|0|0|0|0|" + String(limeCount) + "|0|GOAL", false);
+            return;
+        }
+    }
     if (!found_objects) {
         noDetectionCount++;
         ei_printf("  No objects detected (miss %d/%d)\n", noDetectionCount, NO_DETECTION_THRESHOLD);
 
         // Only send SEARCH after multiple consecutive misses
-        if (noDetectionCount >= NO_DETECTION_THRESHOLD) {
+        if (noDetectionCount >= NO_DETECTION_THRESHOLD && lockedOn && (maxLime >= ARRIVE_LOST_LIME || lastBodyH >= ARRIVE_LOST_BODY_H ||
+                   (lastMoveForward && slowCount >= ARRIVE_LOST_STEPS && maxLime >= ARRIVE_LOST_MIN_LIME))) {
+            // Lost it while it looked big: the rover has driven right up to it and it
+            // no longer fits the picture. That is arriving, not losing.
+            Serial.printf("*** GOAL REACHED - lost the target while close (lime feet reached %d, body was %d px tall, %d forward steps) ***\n", maxLime, lastBodyH, slowCount);
+            goalReached = true;
+            navigation_command = "GOAL";
+            sendToRover(navigation_command);
+        } else if (noDetectionCount >= NO_DETECTION_THRESHOLD) {
             // Smart search: turn toward last known direction
             if (lastKnownDirection == "LEFT") {
                 navigation_command = "SEARCH_LEFT";
@@ -745,16 +1115,17 @@ void loop()
             verifiedStreak = 0;
             verifierOnlyStreak = 0;
             lastTinX = lastTinY = -1;
+            maxLime = 0; lastLime = 0; lastBodyH = 0;
             Serial.println("  Counters reset (object lost)");
 
             // Send SEARCH command
             sendToRover(navigation_command);
-            delay(400);  // Wait for turn to complete before next detection
+            delay(SETTLE_AFTER_SEARCH_MS);  // the rover is still moving: a photo taken now would be blurred
         } else if (lockedOn) {
-            // Keep moving forward slowly - might just be a brief miss
-            navigation_command = "SLOW";
-            ei_printf("  Navigation Command: %s (continuing forward)\n", navigation_command.c_str());
-            sendToRover(navigation_command);
+            // Brief miss while locked on: stand still and look again. Driving on
+            // blind only moves the target further out of view.
+            navigation_command = "HOLD";
+            ei_printf("  Brief miss while locked on - holding still\n");
         } else {
             // Never confirmed anything: do not drive blind, just wait for the next frame
             navigation_command = "HOLD";
@@ -773,6 +1144,23 @@ void loop()
                             String(latest_detection.label) + "|" +
                             String((int)(latest_detection.confidence * 100));
         sendToRover(fullCommand);
+        if (navigation_command == "SLOW") lastMoveForward = true;
+        else if (navigation_command.startsWith("TURN")) lastMoveForward = false;
+        // Let the rover finish this step before the next photo is taken.
+        if (navigation_command != "GOAL" && navigation_command != "HOLD")
+            delay(navigation_command == "SLOW" ? SETTLE_AFTER_SLOW_MS : SETTLE_AFTER_STEP_MS);
+    }
+
+    // Tell the rover board what this picture showed (it does not act on it). The
+    // rover's WiFi is the steadier of the two, so tools follow a run through it.
+    {
+        const bool seen = latest_detection.has_detection;
+        if (seen && curPicIdx >= 0) lastSeenPicIdx = curPicIdx;
+        sendToRover("DET|" + String(detFrame++) + "|" + String(seen ? 1 : 0) + "|" +
+                    String(seen ? latest_detection.offset_x : 0) + "|" + String(seen ? latest_detection.offset_y : 0) + "|" +
+                    String(seen ? (int)(latest_detection.confidence * 100) : 0) + "|" +
+                    String(seen ? limeCount : 0) + "|" + String(seen ? bodyH : 0) + "|" +   // lime-feet pixel count, then bright-body height
+                    navigation_command, false);
     }
 
 #else
@@ -889,6 +1277,54 @@ ObjectPosition positionFromFramePoint(int cx, int cy) {
  * - Object not centered → STEER_LEFT/RIGHT (one wheel only, gentle curve)
  * - Object centered → SLOW (both wheels, slow approach)
  */
+// Counts the lime-green pixels in the area around and below the point (cx, cy) of
+// the full picture in snapshot_buf (3 bytes a pixel, blue first).
+int countLime(int cx, int cy) {
+    const int x0 = max(0, cx - 110), x1 = min(FRAME_WIDTH, cx + 110), y0 = max(0, cy - 10), y1 = min(FRAME_HEIGHT, cy + 110);
+    int n = 0;
+    for (int y = y0; y < y1; y++) {
+        const uint8_t *px = snapshot_buf + (y * FRAME_WIDTH + x0) * 3;
+        for (int x = x0; x < x1; x++, px += 3) {
+            const int b = px[0], g = px[1], r = px[2];
+            if (g > 110 && g * 10 > r * 11 && g * 10 > b * 17 && r * 10 > b * 11) n++;
+        }
+    }
+    return n;
+}
+
+// Measures the bright area joined to the point (cx, cy) of the full picture in
+// snapshot_buf (320x240, 3 bytes a pixel). Works on 4x4 px cells. Sets bodyW,
+// bodyH (px) and bodyCells.
+void measureBody(int cx, int cy) {
+    static uint8_t grid[80 * 60];
+    static uint16_t queue[80 * 60];
+    static uint8_t mark[80 * 60];
+    for (int gy = 0; gy < 60; gy++) for (int gx = 0; gx < 80; gx++) {
+        uint32_t sum = 0;
+        for (int y = 0; y < 4; y++) {
+            const uint8_t *px = snapshot_buf + ((gy * 4 + y) * FRAME_WIDTH + gx * 4) * 3;
+            for (int x = 0; x < 4; x++, px += 3) sum += (px[2] * 3 + px[1] * 6 + px[0]) / 10;   // B,G,R order
+        }
+        grid[gy * 80 + gx] = sum / 16;
+    }
+    memset(mark, 0, sizeof(mark));
+    int gx0 = constrain(cx / 4, 0, 79), gy0 = constrain(cy / 4, 0, 59), best = gy0 * 80 + gx0;
+    for (int y = max(0, gy0 - 3); y <= min(59, gy0 + 3); y++)
+        for (int x = max(0, gx0 - 3); x <= min(79, gx0 + 3); x++)
+            if (grid[y * 80 + x] > grid[best]) best = y * 80 + x;
+    const int th = grid[best] * 72 / 100;
+    int head = 0, tail = 0, x0 = 79, x1 = 0, y0 = 59, y1 = 0;
+    queue[tail++] = best; mark[best] = 1;
+    while (head < tail) {
+        const int c = queue[head++], x = c % 80, y = c / 80;
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+        const int nb[4] = { x > 0 ? c - 1 : -1, x < 79 ? c + 1 : -1, y > 0 ? c - 80 : -1, y < 59 ? c + 80 : -1 };
+        for (int k = 0; k < 4; k++) if (nb[k] >= 0 && !mark[nb[k]] && grid[nb[k]] >= th) { mark[nb[k]] = 1; queue[tail++] = nb[k]; }
+    }
+    bodyW = (x1 - x0 + 1) * 4; bodyH = (y1 - y0 + 1) * 4; bodyCells = tail;
+    bodyTouchesTop = (y0 == 0); bodyTouchesBothSides = (x0 == 0 && x1 == 79);
+}
+
 String generateNavigationCommand(ObjectPosition pos, int scaled_w, int scaled_h) {
     // Calculate object size as percentage of frame (for logging only)
     int bbox_area = scaled_w * scaled_h;
@@ -910,6 +1346,32 @@ String generateNavigationCommand(ObjectPosition pos, int scaled_w, int scaled_h)
     Serial.printf("    Counters: centered=%d/%d, slow=%d/%d\n",
                   centeredCount, CENTERED_THRESHOLD, slowCount, SLOW_THRESHOLD);
 
+    // Close enough: the target's bright body is tall in the picture.
+    measureBody(pos.center_x, pos.center_y);
+    const bool shapeOk = bodyW * 100 <= bodyH * BODY_MAX_W_PERCENT && !bodyTouchesTop && !bodyTouchesBothSides &&
+                         bodyCells <= BODY_MAX_CELLS && bodyCells * 1600 >= bodyW * bodyH * BODY_MIN_FILL_PERCENT;
+    const bool bodyValid = shapeOk && bodyCells >= BODY_MIN_CELLS;
+    lastBodyH = shapeOk ? bodyH : 0;
+    limeCount = countLime(pos.center_x, pos.center_y);
+    lastLime = limeCount; lastSeenX = pos.center_x; lastSeenY = pos.center_y;
+    if (limeCount > maxLime) maxLime = limeCount;
+    Serial.printf("    Body: %d x %d px, %d cells; lime feet: %d px\n", bodyW, bodyH, bodyCells, limeCount);
+    if (!(limeCount >= ARRIVE_LIME || (bodyValid && bodyH >= ARRIVE_BODY_H))) arriveStreak = 0;
+    else if (++arriveStreak < 2) {
+        // Looks close enough: stand still and look once more before deciding.
+        return "HOLD";
+    } else {
+        Serial.printf("*** GOAL REACHED - lime feet %d px, body %d px tall ***\n", limeCount, bodyH);
+        if (FINAL_NUDGE && pos.direction == "CENTER") {
+            pendingGoal = true;      // one last short step straight ahead, then stop
+            return "SLOW";
+        }
+        goalReached = true;
+        centeredCount = 0;
+        slowCount = 0;
+        return "GOAL";
+    }
+
     // HYBRID GOAL CHECK: Stable + approached enough times = GOAL!
     if (centeredCount >= CENTERED_THRESHOLD && slowCount >= SLOW_THRESHOLD) {
         Serial.println("*** GOAL REACHED - STABLE & APPROACHED! ***");
@@ -921,17 +1383,29 @@ String generateNavigationCommand(ObjectPosition pos, int scaled_w, int scaled_h)
         return "GOAL";
     }
 
-    // SIMPLE APPROACH: Object visible anywhere → go forward slowly
-    // No steering - just move toward it. If we lose it, SEARCH will find it again.
-    Serial.println("*** MATCHA VISIBLE - SLOW FORWARD ***");
-    ei_printf("    -> Object visible, moving slowly forward\n");
-
-    // Remember which side the object is on (for smart search if we lose it)
-    if (pos.direction != "CENTER") {
-        lastKnownDirection = pos.direction;
-        Serial.printf("    Last seen: %s\n", lastKnownDirection.c_str());
+    // Remember which side of the middle the target is on, even inside the centre
+    // zone, so that a search starts by turning the short way round.
+    if (pos.offset_x != 0) {
+        lastKnownDirection = (pos.offset_x < 0) ? "LEFT" : "RIGHT";
     }
 
+    // Target off to one side: turn on the spot toward it, one short step, so that
+    // it does not slide out of view while the rover approaches. (Driving one side
+    // only, STEER_LEFT/RIGHT, was tried on the rover and barely turns it.)
+    if (pos.direction == "LEFT") {
+        Serial.println("*** TARGET LEFT - TURN LEFT ***");
+        ei_printf("    -> Target on the left, turning left\n");
+        return "TURN_LEFT";
+    }
+    if (pos.direction == "RIGHT") {
+        Serial.println("*** TARGET RIGHT - TURN RIGHT ***");
+        ei_printf("    -> Target on the right, turning right\n");
+        return "TURN_RIGHT";
+    }
+
+    // Target in the centre zone: step straight toward it.
+    Serial.println("*** TARGET CENTRED - SLOW FORWARD ***");
+    ei_printf("    -> Target centred, moving slowly forward\n");
     slowCount++;  // Count as approach movement
     return "SLOW";
 }
@@ -995,6 +1469,14 @@ bool connectWiFi(void) {
 
     WiFi.mode(WIFI_STA);
     WiFi.setHostname(CAM_NAME);
+    WiFi.setSleep(false);   // no power-saving naps: with them the camera answers seconds late and drops requests
+    // Use the oldest WiFi standard (802.11b). It is slow but far more forgiving of a
+    // weak link, and this board's antenna is small. Measured on the rover: 0-25% of
+    // packets lost with it, 65-78% lost with the default (b/g/n).
+    esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B);
+    // Transmit power stays at full: measured on the rover, lowering it made the link
+    // worse (uploads failed at 13 dBm, worked first time at full power). The camera
+    // must be on a supply that can take the burst, such as a power bank.
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
     int attempts = 0;
@@ -1145,17 +1627,68 @@ esp_err_t viewer_handler(httpd_req_t *req) {
  * @param   req  HTTP request
  * @retval  ESP_OK if successful
  */
-esp_err_t reset_handler(httpd_req_t *req) {
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-
+void resetGoalState(void) {
     goalReached = false;
+    lastBodyH = 0; arriveStreak = 0; pendingGoal = false; lastLime = 0; maxLime = 0;
     centeredCount = 0;
     slowCount = 0;
     lockedOn = false;
     verifiedStreak = 0;
     verifierOnlyStreak = 0;
     lastTinX = lastTinY = -1;
+}
+
+// /run?start=1 starts a run (see RUN MODE above); &limit=SECONDS changes the time
+// limit for that run (10..900). /run alone reports the state and the last result.
+// /runframe lists the pictures kept from the last run; /runframe?i=N sends picture N
+// (0 = oldest kept). "frame" matches the first field of the rover's /detlog lines.
+esp_err_t runframe_handler(httpd_req_t *req) {
+    char q[24] = {0}, v[8] = {0};
+    const uint32_t kept = runPicCount < RUNPIC_SLOTS ? runPicCount : RUNPIC_SLOTS;
+    const uint32_t first = runPicCount - kept;
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK && httpd_query_key_value(q, "i", v, sizeof(v)) == ESP_OK) {
+        const uint32_t i = (uint32_t)atoi(v);
+        if (i >= kept || !runPicData || runMode) return httpd_resp_send_404(req);
+        const uint32_t slot = (first + i) % RUNPIC_SLOTS;
+        char h[16]; snprintf(h, sizeof(h), "%u", (unsigned)runPics[slot].frame);
+        httpd_resp_set_type(req, "image/jpeg");
+        httpd_resp_set_hdr(req, "X-Frame", h);
+        return httpd_resp_send(req, (const char *)runPicData + (size_t)slot * RUNPIC_MAX, runPics[slot].len);
+    }
+    String out = "{\"kept\":" + String(kept) + ",\"frames\":[";
+    for (uint32_t i = 0; i < kept; i++) {
+        const uint32_t slot = (first + i) % RUNPIC_SLOTS;
+        out += String(i ? "," : "") + "[" + String(runPics[slot].frame) + "," + String(runPics[slot].ms) + "]";
+    }
+    out += "]}";
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, out.c_str(), out.length());
+}
+esp_err_t run_handler(httpd_req_t *req) {
+    char q[48] = {0}, v[8] = {0};
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+        httpd_query_key_value(q, "start", v, sizeof(v)) == ESP_OK && v[0] == '1' && !wifiIsOff && !wifiOffAtMs) {
+        wifiOffSeconds = RUN_LIMIT_S;
+        if (httpd_query_key_value(q, "limit", v, sizeof(v)) == ESP_OK) wifiOffSeconds = constrain(atoi(v), 10, 900);
+        runKeepAll = httpd_query_key_value(q, "keepall", v, sizeof(v)) == ESP_OK && v[0] == '1';
+        runMode = true; wifiOffRun = true;
+        wifiOffAtMs = millis() + 700;              // after this answer has gone out
+    }
+    char out[160];
+    snprintf(out, sizeof(out), "{\"running\":%s,\"starting\":%s,\"limit_s\":%u,\"last_result\":\"%s\",\"last_seconds\":%u}",
+             runMode && wifiIsOff ? "true" : "false", runMode && !wifiIsOff ? "true" : "false",
+             runMode ? wifiOffSeconds : RUN_LIMIT_S, runLastResult, runLastSeconds);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    return httpd_resp_send(req, out, strlen(out));
+}
+
+esp_err_t reset_handler(httpd_req_t *req) {
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+
+    resetGoalState();
     Serial.println("*** GOAL RESET - RESUMING SEARCH ***");
 
     const char* response = "{\"status\":\"ok\",\"message\":\"Goal reset, resuming search\"}";
@@ -1167,6 +1700,34 @@ esp_err_t reset_handler(httpd_req_t *req) {
  *
  * @retval  true if server started successfully
  */
+// /wifi?tx=N sets the radio's transmit power (N in 0.25 dBm steps, 8..78) and
+// /wifi?proto=b|bg|bgn picks the WiFi standard; /wifi alone reports both. For
+// finding out why the camera's link drops; a restart puts the defaults back.
+static esp_err_t wifi_handler(httpd_req_t *req) {
+    char q[64], v[12];
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK) {
+        if (httpd_query_key_value(q, "tx", v, sizeof(v)) == ESP_OK) esp_wifi_set_max_tx_power(constrain(atoi(v), 8, 78));
+        if (httpd_query_key_value(q, "proto", v, sizeof(v)) == ESP_OK) {
+            uint8_t m = WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N;
+            if (!strcmp(v, "b")) m = WIFI_PROTOCOL_11B;
+            if (!strcmp(v, "bg")) m = WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G;
+            esp_wifi_set_protocol(WIFI_IF_STA, m);
+        }
+        if (httpd_query_key_value(q, "off", v, sizeof(v)) == ESP_OK) {   // /wifi?off=120&run=1
+            wifiOffSeconds = constrain(atoi(v), 5, 600);
+            char rv[4] = {0};
+            wifiOffRun = httpd_query_key_value(q, "run", rv, sizeof(rv)) == ESP_OK && rv[0] == '1';
+            wifiOffAtMs = millis() + 700;                                  // after this answer has gone out
+        }
+    }
+    int8_t tx = 0; uint8_t proto = 0;
+    esp_wifi_get_max_tx_power(&tx); esp_wifi_get_protocol(WIFI_IF_STA, &proto);
+    char out[96];
+    snprintf(out, sizeof(out), "{\"tx\":%d,\"proto\":%d,\"rssi\":%d,\"channel\":%d}", tx, proto, WiFi.RSSI(), WiFi.channel());
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, out, strlen(out));
+}
+
 bool startStreamServer(void) {
     // Port 80: viewer, JSON and single photos. Port 81: the MJPEG stream only.
     // Each esp_http_server instance serves one request at a time, so an open
@@ -1174,7 +1735,7 @@ bool startStreamServer(void) {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
     config.ctrl_port = 32768;
-    config.max_uri_handlers = 8;
+    config.max_uri_handlers = 12;
     config.stack_size = 8192;
 
     httpd_uri_t detection_uri = { .uri = "/detection", .method = HTTP_GET, .handler = detection_handler, .user_ctx = NULL };
@@ -1182,6 +1743,8 @@ bool startStreamServer(void) {
     httpd_uri_t reset_uri     = { .uri = "/reset",     .method = HTTP_GET, .handler = reset_handler,     .user_ctx = NULL };
     httpd_uri_t pause_uri     = { .uri = "/pause",     .method = HTTP_GET, .handler = pause_handler,     .user_ctx = NULL };
     httpd_uri_t capture_uri   = { .uri = "/capture",   .method = HTTP_GET, .handler = capture_handler,   .user_ctx = NULL };
+    httpd_uri_t run_uri       = { .uri = "/run",       .method = HTTP_GET, .handler = run_handler,       .user_ctx = NULL };
+    httpd_uri_t wifi_uri      = { .uri = "/wifi",      .method = HTTP_GET, .handler = wifi_handler,      .user_ctx = NULL };
     httpd_uri_t health_uri    = { .uri = "/health",    .method = HTTP_GET, .handler = health_handler,    .user_ctx = NULL };
     httpd_uri_t stream_uri    = { .uri = "/stream",    .method = HTTP_GET, .handler = stream_handler,    .user_ctx = NULL };
 
@@ -1196,6 +1759,10 @@ bool startStreamServer(void) {
     httpd_register_uri_handler(camera_httpd, &capture_uri);
     httpd_register_uri_handler(camera_httpd, &pause_uri);
     httpd_register_uri_handler(camera_httpd, &health_uri);
+    httpd_register_uri_handler(camera_httpd, &wifi_uri);
+    httpd_register_uri_handler(camera_httpd, &run_uri);
+    httpd_uri_t runframe_uri  = { .uri = "/runframe",  .method = HTTP_GET, .handler = runframe_handler,  .user_ctx = NULL };
+    httpd_register_uri_handler(camera_httpd, &runframe_uri);
 
     config.server_port = 81;
     config.ctrl_port = 32769;
@@ -1355,6 +1922,15 @@ bool ei_camera_capture(uint32_t img_width, uint32_t img_height, uint8_t *out_buf
         return false;
     }
 
+   // Pictures taken while the rover has seen nothing for a long time are not kept
+   // (a long search, or standing still after STOP, would push out the useful ones).
+   if (runMode && wifiIsOff && runPicData && fb->len <= RUNPIC_MAX && (runKeepAll || noDetectionCount <= 6)) {
+       const uint32_t slot = runPicCount % RUNPIC_SLOTS;
+       memcpy(runPicData + (size_t)slot * RUNPIC_MAX, fb->buf, fb->len);
+       runPics[slot].frame = detFrame; runPics[slot].ms = millis() - runStartMs; runPics[slot].len = fb->len;
+       curPicIdx = (int32_t)runPicCount;
+       runPicCount++;
+   } else curPicIdx = -1;
    bool converted = fmt2rgb888(fb->buf, fb->len, PIXFORMAT_JPEG, snapshot_buf);
 
    esp_camera_fb_return(fb);

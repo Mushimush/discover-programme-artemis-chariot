@@ -27,6 +27,10 @@
 #include <Preferences.h>
 #include <esp_system.h>
 #include <driver/gpio.h>
+#include "mbedtls/base64.h"
+#include "soc/gpio_struct.h"
+#include "soc/soc.h"
+#include "soc/rtc_cntl_reg.h"
 #if __has_include("ota_secret.h")
 #include "ota_secret.h"   // defines OTA_PASSWORD (git-ignored). Without it, WiFi updates stay off.
 #endif
@@ -51,6 +55,12 @@ const char* WIFI_PASSWORD = "YourWiFiPassword";
 #endif
 #ifndef ROVER_NAME
 #define ROVER_NAME "rover"
+#endif
+// The name of the camera that rides on this rover (its CAM_NAME). The rover page
+// uses it to start a run and to show the camera view. With several rovers on one
+// WiFi, give each pair its own two names in wifi_secret.h, e.g. "rover-3" and "rover-cam-3".
+#ifndef CAM_NAME
+#define CAM_NAME "rover-cam"
 #endif
 
 // ----- Status LED (the blue LED on the ESP32 board) -----
@@ -97,14 +107,51 @@ const char* WIFI_PASSWORD = "YourWiFiPassword";
 
 // ----- Timing Constants (ms) -----
 #define COMMAND_TIMEOUT      2000    // wheels stop this long after their controller goes quiet
+#define HAND_STEP_MS         80      // one press of Forward or Back on the page. Kept short: 350 ms at full
+                                     // power on both sides dipped the supply and restarted this board (2026-12-22)
 #define WEB_COMMAND_TIMEOUT  3000    // a little longer over WiFi, where a lost packet costs a full second
 #define USB_COMMAND_TIMEOUT  10000   // same, for commands typed into the serial monitor
 #define CAM_ALIVE_TIMEOUT    5000    // no valid line from the camera for this long = camera silent
 #define TOF_RETRY_INTERVAL   5000
 #define TOF_LOG_INTERVAL     2000
-#define PULSE_DURATION       100
-#define STEER_PULSE_DURATION 75
-#define SLOW_PULSE_DURATION  125
+// Step lengths in ms and motor power (0-255). These are variables, not #defines,
+// so that they can be tuned over WiFi with /set?name=value (see handleSet). A
+// restart puts every one back to the value written here.
+int PULSE_DURATION        = 100;  // one turn step while lining up on the target
+int SEARCH_PULSE_DURATION = 200;  // one turn step while searching
+int STEER_PULSE_DURATION  = 75;   // one-side steer step
+int SLOW_PULSE_DURATION   = 20;   // one slow step forward: time at full power, on top of the 200 ms ramp up and down
+                                  // (was 125 with a 40 ms ramp; 20 is an estimate of the same distance, not yet measured)
+int RAMP_MS    = 200;   // wheels speed up and slow down over this long, instead of a hard on/off.
+                        // Measured 2026-12-21: a hard start pulls the boards' supply down far enough to
+                        // restart them; at 200 ms the dip is gone on straight moves and curves.
+int ARC_RAMP_MS = 40;   // the same, for moves that drive one side only (curves, steering). Measured
+                        // 2026-12-21: one side alone causes no supply dip even with a hard start, so
+                        // these keep the short ramp and the step sizes tuned on 2026-12-18.
+bool lastStartStaggered = false, lastLeadLeft = true;   // how the wheels were last started, so they can be stopped the same way
+bool startLeftFirst = true;   // Straight moves start one side, then the other, taking turns at going first.
+                        // Measured 2026-12-21 on a part-used battery: both sides together with a 200 ms
+                        // ramp still dipped the supply to 2.80-2.96 V and restarted this board; one side
+                        // after the other, 200 ms each, kept it at 3.02-3.11 V. Taking turns cancels the
+                        // small twist each start gives the rover.
+int DUTY_START = 120;   // power the ramp starts from (below this the wheels do not turn)
+int DUTY_TURN  = 255;   // power while turning on the spot
+int DUTY_DRIVE = 255;   // power for FWD / BWD
+int DUTY_SLOW  = 255;   // power for a slow step forward
+int ARC_MS     = 150;   // one lining-up step when following the camera: a short forward curve
+int ARC_OUTER  = 255;   // power of the outer side during that curve
+int ARC_INNER  = 0;     // power of the inner side (lower = tighter curve)
+int SEARCH_MODE   = 1;   // 1 = search by a forward curve then a backward curve (turns without the wheels scrubbing), 0 = turn on the spot
+int SEARCH_ARC_MS = 180; // length of each of those two curves
+int LEFT_SCALE  = 100;  // percent of power the left side gets: lower it if the rover pulls to the right
+int RIGHT_SCALE = 100;  // same for the right side
+// The two sides are not equally strong, and a motor at reduced power may not start
+// at all. So turns always use full power, and left is balanced against right by
+// giving each direction its own step length (0 = use the common length above).
+int ARC_MS_L = 0, ARC_MS_R = 0;                 // lining-up step, left / right
+int SEARCH_ARC_MS_L = 0, SEARCH_ARC_MS_R = 0;   // search step, left / right
+int nextDuty   = -1;    // power the next setMotors() call will use (-1 = full)
+#define PWM_FREQ_HZ 5000
 
 // ----- Logging -----
 #define LOG_SIZE 10
@@ -152,6 +199,9 @@ String camLine = "";
 bool camLineOverflow = false;
 unsigned long lastCamLineMs = 0;
 bool camEverHeard = false;
+String camDet = "";                // last "what I see" report from the camera (DET|...)
+unsigned long camDetMs = 0;
+unsigned long camDetCount = 0;
 uint32_t camGood = 0, camBad = 0, camLegacy = 0, camHbMissed = 0, camRestarts = 0;
 long camLastSeq = -1;
 long camBootCount = -1, camBrownouts = -1;   // reported by the camera each time it starts
@@ -177,6 +227,51 @@ float battMv = 0;            // smoothed, right now
 float battIdleMv = 0;        // last reading with the wheels stopped
 float battMinMv = 0;         // lowest seen since boot (shows the sag under load)
 bool battLow = false;
+RTC_NOINIT_ATTR uint32_t pwrCrashMagic;     // set while recording: still set after a restart = it crashed mid-test
+RTC_NOINIT_ATTR uint16_t pwrCrashMinMv;
+// Set while a run is in progress. Still set after a restart = this board restarted in
+// the middle of a run (a power dip), so the page can say so instead of "Ready".
+RTC_NOINIT_ATTR uint32_t runMagic;
+RTC_NOINIT_ATTR uint32_t runSecondsSoFar;
+#define RUN_MAGIC 0x52554E21
+bool stopCameraAfterRestart = false;
+// Every picture the camera reported during the current or last run, for /detlog.
+// The camera's WiFi is off during a run, so this board keeps the record.
+#define DETLOG_SIZE 400
+struct DetEntry { uint32_t ms; char line[52]; };
+DetEntry detLog[DETLOG_SIZE]; int detLogCount = 0;
+// SIGNALS TO THE CAMERA, on the same wire the camera talks on. This board holds
+// the wire LOW for a set time (no camera line can do that) and the camera times it:
+//   200 ms = START a run, 400 ms = STOP it, 600 ms = camera WiFi ON, 800 ms = WiFi OFF.
+// Both boards only pull the wire low or let go (open drain + pull-up), so they
+// cannot push against each other. Each signal is repeated until the camera's
+// answer arrives on the wire, at most CAM_SIGNAL_TRIES times.
+enum { CAMSIG_NONE = 0, CAMSIG_START, CAMSIG_STOP, CAMSIG_WIFI_ON, CAMSIG_WIFI_OFF, CAMSIG_PICTURE };
+const uint16_t CAM_SIGNAL_MS[6] = { 0, 200, 400, 600, 800, 1000 };   // 1000 ms = send the arrival picture again
+#define CAM_SIGNAL_TRIES 4
+#define CAM_SIGNAL_RETRY_MS 3500
+uint8_t camSigAfter = CAMSIG_NONE;   // a second signal to send once the current one is answered
+uint8_t camSigWant = CAMSIG_NONE, camSigLast = CAMSIG_NONE, camSigTries = 0;
+bool camSigFailed = false, camSigStopAnswered = false;
+volatile bool camSigHolding = false;
+int camSigLevelWhileHeld = -1;
+unsigned long camSigNextMs = 0; uint32_t camSigSent = 0;
+esp_timer_handle_t camSigTimer = NULL;
+bool camNetWanted = false; String camNetIp = "-";
+// THE ARRIVAL PICTURE. When a run ends at the target the camera sends one small
+// picture down the wire as text lines (PIC|id|bytes|lines, then P|n|base64 of 60
+// bytes, then PICEND|id). It is put together here and served at /pic, so the page
+// can show what the camera sees without the camera's WiFi. A damaged or missing
+// line means the whole picture is asked for again (CAMSIG_PICTURE), twice at most.
+#define PIC_MAX 5400
+#define PIC_LINE_BYTES 60
+#define PIC_MAX_LINES (PIC_MAX / PIC_LINE_BYTES)
+uint8_t picBuf[PIC_MAX]; uint8_t picGotLine[PIC_MAX_LINES];
+uint32_t picId = 0; int picLen = 0, picLines = 0, picGot = 0, picAsks = 0;
+enum { PIC_NONE = 0, PIC_WAITING, PIC_RECEIVING, PIC_READY, PIC_FAILED };
+uint8_t picState = PIC_NONE; unsigned long picLastMs = 0; bool picHeaderSeen = false;
+bool runActive = false; unsigned long runStartedMs = 0; unsigned long runLastSeconds = 0; String runResult = "none";   // a run started from the camera page
+bool pwrCrashAtBoot = false; int pwrCrashAtBootMinMv = 0;   // the last /pwrlog recording ended in a restart
 int battLowStreak = 0;
 unsigned long lastBattSampleMs = 0;
 unsigned long motorsStoppedAtMs = 0;
@@ -191,12 +286,22 @@ void setupWebServer();
 void startNetworkServices();
 
 // Web handlers
+void setupCamSignals();
+void requestCamSignal(uint8_t what);
+void serviceCamSignal();
 void handleRoot();
 void handleCommand();
 void handleStatus();
 void handleLog();
 void handleTof();
 void handleHealth();
+void handleSet();
+void handleDrive();
+void handlePwrLog();
+void handleDetLog();
+void handlePic();
+void handleI2cScan();
+void drivePwm(int left, int right, int ms);
 
 // Commands
 void processCommand(String cmd, Source src = SRC_USB);
@@ -240,12 +345,16 @@ void setup() {
     // (Not pinMode(): that disconnects the pin from the serial port and the
     // rover then hears nothing at all.)
     gpio_pullup_en((gpio_num_t)RXD2);
+    setupCamSignals();
 
     // Motor pins
-    pinMode(LEFT_FWD, OUTPUT);
-    pinMode(LEFT_BWD, OUTPUT);
-    pinMode(RIGHT_FWD, OUTPUT);
-    pinMode(RIGHT_BWD, OUTPUT);
+    // Each motor pin gets its own PWM channel, so wheel power can be ramped.
+    const int motorPins[4] = { LEFT_FWD, LEFT_BWD, RIGHT_FWD, RIGHT_BWD };
+    for (int i = 0; i < 4; i++) {
+        ledcSetup(i, PWM_FREQ_HZ, 8);
+        ledcAttachPin(motorPins[i], i);
+        ledcWrite(i, 0);
+    }
     stopMotors();
 
     pinMode(STATUS_LED_PIN, OUTPUT);
@@ -254,6 +363,13 @@ void setup() {
     // Why did we (re)start, and how many times so far? A BROWNOUT here means the
     // 5 V supply dipped: battery low, or the motors pulled it down.
     resetReason = esp_reset_reason();
+    if (resetReason != ESP_RST_POWERON && pwrCrashMagic == 0xB105F00D) { pwrCrashAtBoot = true; pwrCrashAtBootMinMv = pwrCrashMinMv; }
+    pwrCrashMagic = 0;
+    if (resetReason != ESP_RST_POWERON && runMagic == RUN_MAGIC) {
+        runResult = "power dip"; runLastSeconds = runSecondsSoFar;
+        stopCameraAfterRestart = true;         // the camera is still in its run: end it
+    }
+    runMagic = 0;
     prefs.begin("rover", false);
     bootCount = prefs.getUInt("boots", 0) + 1;
     prefs.putUInt("boots", bootCount);
@@ -324,6 +440,12 @@ void setupWebServer() {
     server.on("/log", handleLog);
     server.on("/tof", handleTof);
     server.on("/health", handleHealth);
+    server.on("/set", handleSet);
+    server.on("/drive", handleDrive);
+    server.on("/pwrlog", handlePwrLog);
+    server.on("/detlog", handleDetLog);
+    server.on("/pic", handlePic);
+    server.on("/i2cscan", handleI2cScan);
     server.begin();
     Serial.println("Web server started");
 }
@@ -355,6 +477,7 @@ void startNetworkServices() {
 void loop() {
     server.handleClient();
     serviceWiFi();
+    serviceCamSignal();
 
     // Lines from ESP32-CAM. Read a character at a time so a half-received line
     // never holds up the loop (and with it the watchdog and the web page).
@@ -365,8 +488,8 @@ void loop() {
             else handleCamLine(camLine);
             camLine = "";
             camLineOverflow = false;
-        } else if (c != '\r') {
-            if (camLine.length() < 64) camLine += c;
+        } else if (c != '\r' && c != 0) {   // a 0 is what this board's own signal on the wire reads as
+            if (camLine.length() < 110) camLine += c;
             else camLineOverflow = true;
         }
     }
@@ -451,6 +574,46 @@ void handleCamLine(String line) {
         return;
     }
 
+    // The arrival picture, in pieces. Only lines with a good checksum are used.
+    if (line.startsWith("PIC|") || line.startsWith("P|") || line.startsWith("PICEND|")) {
+        if (!checked) { camBad++; return; }
+        camGood++; lastCamLineMs = millis(); camEverHeard = true; picLastMs = millis();
+        if (line.startsWith("PIC|")) {
+            int a = line.indexOf('|', 4), b = a > 0 ? line.indexOf('|', a + 1) : -1;
+            picHeaderSeen = true;
+            if (a < 0 || b < 0) return;
+            picId = line.substring(4, a).toInt(); picLen = line.substring(a + 1, b).toInt(); picLines = line.substring(b + 1).toInt();
+            picGot = 0; memset(picGotLine, 0, sizeof(picGotLine));
+            if (picLen <= 0 || picLen > PIC_MAX || picLines <= 0 || picLines > PIC_MAX_LINES) { picState = PIC_FAILED; picLines = 0; }
+            else picState = PIC_RECEIVING;
+        } else if (line.startsWith("P|")) {
+            int a = line.indexOf('|', 2);
+            if (picState != PIC_RECEIVING || a < 0) return;
+            const int idx = line.substring(2, a).toInt();
+            if (idx < 0 || idx >= picLines || picGotLine[idx]) return;
+            size_t n = 0;
+            if (mbedtls_base64_decode(picBuf + idx * PIC_LINE_BYTES, PIC_LINE_BYTES, &n, (const unsigned char*)line.c_str() + a + 1, line.length() - a - 1) != 0) return;
+            picGotLine[idx] = 1; picGot++;
+        } else if (picState == PIC_RECEIVING) {
+            // All there, and it starts and ends like a JPEG picture?
+            if (picGot == picLines && picLen >= 4 && picBuf[0] == 0xFF && picBuf[1] == 0xD8 && picBuf[picLen - 2] == 0xFF && picBuf[picLen - 1] == 0xD9) picState = PIC_READY;
+            else if (picAsks >= 2) picState = PIC_FAILED;
+            else { picAsks++; picHeaderSeen = false; requestCamSignal(CAMSIG_PICTURE); }
+        }
+        return;
+    }
+
+    // The camera's WiFi state: NET|wanted(0/1)|address or "-". IDLE answers a STOP
+    // signal when no run was in progress. Both only obeyed with a good checksum.
+    if (line.startsWith("NET|") || line == "IDLE") {
+        if (!checked) { camBad++; return; }
+        camGood++; lastCamLineMs = millis(); camEverHeard = true;
+        if (line == "IDLE") { camSigStopAnswered = true; return; }
+        int a = line.indexOf('|', 4);
+        if (a > 0) { camNetWanted = line.substring(4, a) == "1"; camNetIp = line.substring(a + 1); }
+        return;
+    }
+
     // Heartbeat: proves the camera and the wire are alive. Never moves anything.
     if (line.startsWith("HB|")) {
         long seq = line.substring(3).toInt();
@@ -462,6 +625,53 @@ void handleCamLine(String line) {
         camGood++;
         lastCamLineMs = millis();
         camEverHeard = true;
+        return;
+    }
+
+    // What the camera saw in its last picture: DET|frame|seen|offset_x|offset_y|conf|w|h|command.
+    // Kept for /health so a laptop can follow a run through this board's WiFi. Moves nothing.
+    if (line.startsWith("DET|")) {
+        camDet = line.substring(4);
+        camDetMs = millis();
+        if (runActive && detLogCount < DETLOG_SIZE) {
+            detLog[detLogCount].ms = millis() - runStartedMs;
+            strncpy(detLog[detLogCount].line, camDet.c_str(), sizeof(detLog[0].line) - 1);
+            detLog[detLogCount].line[sizeof(detLog[0].line) - 1] = 0;
+            detLogCount++;
+        }
+        camDetCount++;
+        camGood++;
+        lastCamLineMs = millis();
+        camEverHeard = true;
+        return;
+    }
+
+    // A run started from the camera's page. The camera switches its own WiFi off
+    // for the run, so these two lines are how this board learns that a run has
+    // begun and ended. Only obeyed when the checksum is right.
+    if (line == "RUN_START" || line == "RUN_END" || line.startsWith("RUN_END|")) {
+        if (!checked) { camBad++; return; }
+        camGood++; lastCamLineMs = millis(); camEverHeard = true;
+        if (line == "RUN_START") {
+            isPaused = false; runActive = true; runStartedMs = millis(); runResult = "running"; detLogCount = 0;
+            picState = PIC_NONE;
+            runMagic = RUN_MAGIC; runSecondsSoFar = 0;
+            currentStatus = "RUN";
+            addToLog("CAM", "run started");
+        } else {
+            camSigStopAnswered = true;
+            runMagic = 0;
+            stopMotors();
+            isPaused = true;
+            if (runActive) {       // not already stopped by hand: that result and time stay
+                runActive = false;
+                runResult = line.length() > 8 ? line.substring(8) : "ended";
+                runLastSeconds = (millis() - runStartedMs) / 1000;
+                if (runResult == "target reached") { picState = PIC_WAITING; picLastMs = millis(); picAsks = 0; picGot = 0; picLines = 0; }
+            }
+            currentStatus = "RUN_ENDED";
+            addToLog("CAM", "run ended: " + runResult);
+        }
         return;
     }
 
@@ -524,14 +734,27 @@ void serviceWatchdog() {
 }
 
 void serviceWiFi() {
+    static bool wasDown = false;
     if (WiFi.status() == WL_CONNECTED) {
         wifiDownSinceMs = 0;
         if (!netServicesStarted) startNetworkServices();
+        else if (wasDown) {
+            // Back after a drop: announce the name again, or http://<name>.local/
+            // stops working until the next power cycle (seen 2026-12-22).
+            MDNS.end();
+            MDNS.begin(ROVER_NAME);
+            MDNS.addService("http", "tcp", 80);
+#ifdef OTA_PASSWORD
+            MDNS.enableArduino(3232, true);
+#endif
+        }
+        wasDown = false;
 #ifdef OTA_PASSWORD
         ArduinoOTA.handle();
 #endif
         return;
     }
+    wasDown = true;
     if (wifiDownSinceMs == 0) wifiDownSinceMs = millis();
     if (millis() - wifiDownSinceMs > 15000) {   // still down: ask again
         wifiDownSinceMs = millis();
@@ -572,6 +795,73 @@ void serviceBattery() {
 #endif
 }
 
+static void camSigRelease(void *) {
+    gpio_set_level((gpio_num_t)RXD2, 1);      // let go of the wire
+    camSigHolding = false;
+}
+
+void setupCamSignals() {
+    // The camera-wire pin stays the serial input it was, and also becomes an
+    // open-drain output that rests "let go". The level is set before the direction
+    // so the wire is never pulled low by accident at start-up.
+    // IO16 is the serial port's "home" pin, so the port takes a direct route to it
+    // that ignores this board's output on the pin (measured: the pin was set to pull
+    // low and the wire stayed high). Put the pin on the ordinary route and connect
+    // the serial input to it again through that route.
+    PIN_FUNC_SELECT(GPIO_PIN_MUX_REG[RXD2], PIN_FUNC_GPIO);
+    gpio_matrix_in(RXD2, U2RXD_IN_IDX, false);
+    gpio_set_level((gpio_num_t)RXD2, 1);
+    gpio_set_direction((gpio_num_t)RXD2, GPIO_MODE_INPUT_OUTPUT_OD);
+    gpio_pullup_en((gpio_num_t)RXD2);
+    const esp_timer_create_args_t args = { .callback = &camSigRelease, .arg = NULL, .dispatch_method = ESP_TIMER_TASK, .name = "camsig" };
+    esp_timer_create(&args, &camSigTimer);
+}
+
+void requestCamSignal(uint8_t what) {
+    camSigAfter = CAMSIG_NONE;
+    camSigWant = what; camSigLast = what; camSigTries = 0; camSigFailed = false;
+    camSigStopAnswered = false; camSigNextMs = millis();
+}
+
+// Has the camera done what the last signal asked? Its answer comes back on the wire.
+static bool camSignalAnswered() {
+    switch (camSigWant) {
+        case CAMSIG_START:    return runActive;
+        case CAMSIG_STOP:     return camSigStopAnswered;
+        case CAMSIG_WIFI_ON:  return camNetWanted;
+        case CAMSIG_WIFI_OFF: return !camNetWanted;
+        case CAMSIG_PICTURE:  return picHeaderSeen;
+    }
+    return true;
+}
+
+void serviceCamSignal() {
+    if (runActive) runSecondsSoFar = (millis() - runStartedMs) / 1000;
+    if (stopCameraAfterRestart && cameraAlive() && camSigWant == CAMSIG_NONE) { stopCameraAfterRestart = false; requestCamSignal(CAMSIG_STOP); }
+    // Picture expected but the lines have stopped coming: ask for it again.
+    if ((picState == PIC_WAITING || picState == PIC_RECEIVING) && millis() - picLastMs > 5000 && camSigWant == CAMSIG_NONE) {
+        if (picAsks >= 2) picState = PIC_FAILED;
+        else { picAsks++; picLastMs = millis(); picHeaderSeen = false; requestCamSignal(CAMSIG_PICTURE); }
+    }
+    if (camSigWant == CAMSIG_NONE || camSigHolding) return;
+    if (camSignalAnswered()) {
+        camSigWant = CAMSIG_NONE;
+        if (camSigAfter) { const uint8_t next = camSigAfter; camSigAfter = CAMSIG_NONE; requestCamSignal(next); }
+        return;
+    }
+    if ((long)(millis() - camSigNextMs) < 0) return;
+    if (camSigTries >= CAM_SIGNAL_TRIES) { camSigWant = CAMSIG_NONE; camSigAfter = CAMSIG_NONE; camSigFailed = true; return; }
+    camSigTries++; camSigSent++;
+    camSigNextMs = millis() + CAM_SIGNAL_MS[camSigWant] + CAM_SIGNAL_RETRY_MS;
+    // The length is timed by a hardware timer, not by this loop, so a motor move
+    // or a web request cannot stretch one signal into another.
+    camSigHolding = true;
+    gpio_set_level((gpio_num_t)RXD2, 0);
+    delayMicroseconds(300);
+    camSigLevelWhileHeld = gpio_get_level((gpio_num_t)RXD2);   // 0 = the wire really went low
+    esp_timer_start_once(camSigTimer, (uint64_t)CAM_SIGNAL_MS[camSigWant] * 1000ULL);
+}
+
 bool cameraAlive() {
     return camEverHeard && millis() - lastCamLineMs < CAM_ALIVE_TIMEOUT;
 }
@@ -580,8 +870,8 @@ void serviceStatusLed() {
     int blinks = 0;
     if (battLow) blinks = 1;
     else if (WiFi.status() != WL_CONNECTED) blinks = 2;
-    else if (USE_TOF_SENSOR && !tofAvailable) blinks = 3;
-    else if (!cameraAlive()) blinks = 4;
+    else if (!cameraAlive()) blinks = 4;                 // before the sensor: the rover cannot run without the camera
+    else if (USE_TOF_SENSOR && !tofAvailable) blinks = 3; // the distance sensor is optional: the rover still runs
 
     if (blinks == 0) { digitalWrite(STATUS_LED_PIN, HIGH); return; }
     unsigned long t = millis() % (blinks * 400UL + 1200UL);
@@ -608,8 +898,14 @@ const char* resetReasonName(esp_reset_reason_t r) {
 String healthJson() {
     unsigned long now = millis();
     bool wifiUp = WiFi.status() == WL_CONNECTED;
-    String j = "{\"device\":\"rover\",\"name\":\"" + String(ROVER_NAME) + "\"";
+    String j = "{\"device\":\"rover\",\"name\":\"" + String(ROVER_NAME) + "\",\"cam_name\":\"" CAM_NAME "\"";
     j += ",\"firmware\":\"" __DATE__ " " __TIME__ "\"";
+    j += ",\"run\":{\"active\":" + String(runActive ? "true" : "false") + ",\"result\":\"" + runResult + "\",\"seconds\":" + String(runActive ? (millis() - runStartedMs) / 1000 : runLastSeconds) + "}";
+    static const char* const PIC_STATE[] = { "none", "waiting", "receiving", "ready", "failed" };
+    j += ",\"pic\":{\"state\":\"" + String(PIC_STATE[picState]) + "\",\"id\":" + String(picId) + ",\"bytes\":" + String(picLen) + ",\"lines\":" + String(picLines) + ",\"got\":" + String(picGot) + ",\"asks\":" + String(picAsks) + "}";
+    j += ",\"cam_net\":{\"wanted\":" + String(camNetWanted ? "true" : "false") + ",\"ip\":\"" + camNetIp + "\"}";
+    j += ",\"signal\":{\"pending\":" + String(camSigWant) + ",\"next\":" + String(camSigAfter) + ",\"last\":" + String(camSigLast) + ",\"tries\":" + String(camSigTries) + ",\"sent\":" + String(camSigSent) + ",\"level_while_held\":" + String(camSigLevelWhileHeld) + ",\"failed\":" + String(camSigFailed ? "true" : "false") + "}";
+    if (pwrCrashAtBoot) j += ",\"pwrlog_crashed_min_mv\":" + String(pwrCrashAtBootMinMv);
     j += ",\"uptime_s\":" + String(now / 1000);
     j += ",\"reset_reason\":\"" + String(resetReasonName(resetReason)) + "\"";
     j += ",\"boot_count\":" + String(bootCount);
@@ -628,6 +924,7 @@ String healthJson() {
     j += ",\"cm\":" + String(lastTofCm);
     j += ",\"age_ms\":" + String(lastTofOkMs ? (long)(now - lastTofOkMs) : -1);
     j += ",\"timeouts\":" + String(tofTimeouts) + "}";
+    j += ",\"det\":{\"count\":" + String(camDetCount) + ",\"age_ms\":" + String(camDetCount ? (long)(millis() - camDetMs) : -1) + ",\"line\":\"" + camDet + "\"}";
     j += ",\"cam_link\":{\"alive\":" + String(cameraAlive() ? "true" : "false");
     j += ",\"age_ms\":" + String(camEverHeard ? (long)(now - lastCamLineMs) : -1);
     j += ",\"good\":" + String(camGood) + ",\"bad\":" + String(camBad);
@@ -656,114 +953,278 @@ String healthJson() {
 // SECTION 6: WEB SERVER HANDLERS
 // ============================================================================
 
-void handleRoot() {
-    String html = R"rawliteral(
+// The page students use: ready check, START, STOP, and what the rover is doing in
+// plain words. It lives on this board because this board keeps its WiFi during a
+// run (the camera switches its own off), so the page stays alive the whole time.
+static const char STUDENT_PAGE[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Rover Control</title>
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <style>
-        body { font-family: Arial; text-align: center; margin: 20px; background: #1a1a2e; color: white; }
-        h1 { color: #00d4ff; margin-bottom: 10px; }
-        .btn { padding: 15px 30px; margin: 5px; font-size: 16px; border: none; border-radius: 8px; cursor: pointer; min-width: 100px; }
-        .btn-move { background: #4CAF50; color: white; }
-        .btn-turn { background: #2196F3; color: white; }
-        .btn-stop { background: #f44336; color: white; }
-        .btn-resume { background: #8bc34a; color: white; }
-        .btn-other { background: #ff9800; color: white; }
-        .btn-reset { background: #9c27b0; color: white; }
-        .btn-stream { background: #e91e63; color: white; }
-        .btn:active { transform: scale(0.95); }
-        .row { margin: 5px; }
-        #status { padding: 12px; margin: 10px auto; background: #16213e; border-radius: 5px; font-size: 18px; max-width: 400px; }
-        .video-container { margin: 15px auto; max-width: 340px; }
-        .video-container img { width: 320px; height: 240px; background: #000; border: 2px solid #333; border-radius: 5px; }
-        .cam-controls { margin: 10px 0; }
-        .cam-controls input { padding: 8px; width: 150px; border-radius: 5px; border: none; margin-right: 5px; }
-        #log { background:#0d1117; padding:10px; border-radius:5px; font-family:monospace; font-size:11px; text-align:left; max-width:400px; margin:15px auto; height:120px; overflow-y:auto; }
-        #log .tof { color: #00bcd4; }
-        #log .cam { color: #8bc34a; }
-        .section-label { color: #888; font-size: 12px; margin-top: 15px; }
-    </style>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rover</title>
+<style>
+*{box-sizing:border-box}
+body{font-family:Arial,sans-serif;margin:0 auto;padding:16px;background:#12141c;color:#f2f2f2;max-width:460px}
+h1{font-size:20px;margin:4px 0 12px;color:#c9d1e3}
+.card{background:#1d2130;border-radius:10px;padding:12px 14px;margin-bottom:12px}
+.card h2{font-size:13px;margin:0 0 8px;color:#9aa3b8;font-weight:normal;text-transform:uppercase;letter-spacing:.5px}
+#state{display:flex;align-items:center;margin-bottom:4px}
+#lamp{flex:none;width:16px;height:16px;border-radius:50%;margin-right:10px;background:#f0b429}
+#lamp.ok{background:#3ecf6e}#lamp.bad{background:#ff5a52}#lamp.run{background:#4aa3ff}
+#big{font-size:21px;font-weight:bold;margin:0}
+#sub{font-size:14px;color:#c3cada;line-height:1.4;min-height:20px}
+.btns{display:flex;gap:10px;margin-top:12px}
+button{font-size:15px;padding:10px 14px;border:0;border-radius:8px;color:#fff;background:#3a4662}
+.btns button{flex:1;font-size:20px;font-weight:bold;padding:18px 0;border-radius:10px}
+#start{background:#2e9e4f}#start:disabled{background:#3a4152;color:#8a91a3}
+#stop{background:#d93a32}
+#story{font-size:14px;line-height:1.5;max-height:230px;overflow-y:auto}
+#story div{padding:3px 0;border-bottom:1px solid #2a2f40}
+#story .t{color:#7f879b;display:inline-block;width:74px;font-variant-numeric:tabular-nums}
+#story .good{color:#7be495}
+#lamp.spin{background:none;border:3px solid #4a5370;border-top-color:#8ab4ff;animation:sp 0.9s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+details{font-size:14px;color:#c3cada}
+summary{cursor:pointer;color:#9aa3b8;font-size:13px;text-transform:uppercase;letter-spacing:.5px}
+.chk{display:flex;align-items:flex-start;margin:8px 0;line-height:1.35}
+.dot{flex:none;width:10px;height:10px;border-radius:50%;margin:5px 10px 0 0;background:#666}
+.ok .dot{background:#3ecf6e}.bad .dot{background:#ff5a52}.wait .dot{background:#f0b429}
+.chk small{display:block;color:#9aa3b8;font-size:13px}
+#pad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;max-width:300px;margin:auto}
+#pad button{font-size:22px;padding:12px 0;background:#31507f}
+#pad button:disabled{background:#2a3040;color:#6f778a}
+#pad small{display:block;font-size:12px;font-weight:normal}
+#padnote{font-size:13px;color:#9aa3b8;text-align:center;margin-top:8px}
+.teach{border-top:1px solid #2a2f40;margin-top:12px;padding-top:10px;font-size:13px;color:#9aa3b8;line-height:1.4}
+#foundbox{position:relative;width:100%;aspect-ratio:4/3;background:#0d0f16;border-radius:8px;overflow:hidden}
+#found{width:100%;height:100%;object-fit:cover;display:none}
+#foundwait{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;font-size:14px;color:#9aa3b8;text-align:center;padding:0 16px}
+.spinner{width:34px;height:34px;border-radius:50%;border:4px solid #2f3650;border-top-color:#8ab4ff;animation:sp 0.9s linear infinite}
+textarea{width:100%;height:90px;margin-top:8px;background:#0d0f16;color:#c3cada;border:1px solid #2a2f40;border-radius:6px;font-size:11px;display:none}
+a{color:#8ab4ff;font-size:13px}
+</style>
 </head>
 <body>
-    <h1>Rover Control</h1>
-    <div id="status">Loading...</div>
+<h1 id="title">Rover</h1>
 
-    <div class="video-container">
-        <img id="camFeed" src="" alt="Camera Feed - Enter IP and Connect">
-    </div>
-    <div class="cam-controls">
-        <input type="text" id="camIP" placeholder="CAM IP (e.g. 192.168.1.100)">
-        <button class="btn btn-stream" onclick="connectStream()">Connect</button>
-        <button class="btn btn-reset" onclick="resetGoal()">Reset Goal</button>
-    </div>
+<div class="card">
+<div id="state"><span id="lamp" class="spin"></span><p id="big">Connecting to the rover&hellip;</p></div>
+<div id="sub"></div>
+<div class="btns">
+<button id="start" disabled onclick="startRun()">START</button>
+<button id="stop" onclick="stopRun()">STOP</button>
+</div>
+</div>
 
-    <div class="section-label">Movement</div>
-    <div class="row"><button class="btn btn-move" onclick="send('FORWARD')">FWD</button></div>
-    <div class="row">
-        <button class="btn btn-turn" onclick="send('TURN_LEFT')">LEFT</button>
-        <button class="btn btn-stop" onclick="send('STOP')">PAUSE</button>
-        <button class="btn btn-resume" onclick="resume()">RESUME</button>
-        <button class="btn btn-turn" onclick="send('TURN_RIGHT')">RIGHT</button>
-    </div>
-    <div class="row"><button class="btn btn-move" onclick="send('BACKWARD')">BWD</button></div>
-    <div class="row">
-        <button class="btn btn-other" onclick="send('SEARCH')">SEARCH</button>
-    </div>
+<div class="card"><h2>Drive by hand</h2>
+<div id="pad">
+<span></span><button onclick="step('STEP_FWD')">&#9650;<small>Forward</small></button><span></span>
+<button onclick="step('TURN_LEFT')">&#9664;<small>Left</small></button><span></span><button onclick="step('TURN_RIGHT')">&#9654;<small>Right</small></button>
+<span></span><button onclick="step('STEP_BACK')">&#9660;<small>Back</small></button><span></span>
+</div>
+<div id="padnote">Each press moves the rover one short step.</div>
+</div>
 
-    <div class="section-label">Sensor Log</div>
-    <div id="log"></div>
+<div class="card"><h2>What the rover is doing</h2>
+<div id="story"><div>Nothing yet. Press START when the rover is in place.</div></div>
+</div>
 
-    <script>
-        function send(a){fetch('/cmd?action='+a).then(r=>r.text()).then(t=>document.getElementById('status').innerText=t);}
+<div class="card" id="foundcard" style="display:none"><h2>Rocket found: the last picture with the rocket in it</h2>
+<div id="foundbox"><img id="found" alt="" style="image-rendering:auto"><div id="foundwait"><span class="spinner"></span><span id="foundnote"></span></div></div>
+</div>
 
-        function connectStream(){
-            var ip=document.getElementById('camIP').value.trim();
-            if(!ip){alert('Enter CAM IP first');return;}
-            localStorage.setItem('camIP',ip);
-            document.getElementById('camFeed').src='http://'+ip+'/stream';
-        }
+<div class="card">
+<details id="det"><summary>Checks</summary>
+<div id="c_rover" class="chk wait"><span class="dot"></span><span></span></div>
+<div id="c_wire" class="chk wait"><span class="dot"></span><span></span></div>
+<div id="c_pwr" class="chk wait"><span class="dot"></span><span></span></div>
+<div id="c_cam" class="chk wait"><span class="dot"></span><span></span></div>
+<button onclick="report()">Copy report for the teacher</button>
+<textarea id="rep" readonly></textarea>
+</details>
+</div>
 
-        function resetGoal(){
-            var ip=document.getElementById('camIP').value.trim();
-            if(!ip){alert('Enter CAM IP first');return;}
-            localStorage.setItem('camIP',ip);
-            fetch('http://'+ip+'/reset',{mode:'no-cors'});
-        }
+<script>
+var H=null, lostSince=0, wasRunning=false, first=true, pressed=0, lastStory='';
+function $(i){return document.getElementById(i);}
+function chk(id,cls,text,help){var e=$(id);e.className='chk '+cls;e.lastChild.innerHTML=text+(help?'<small>'+help+'</small>':'');}
+function state(cls,big,sub){$('lamp').className=cls;$('big').textContent=big;$('sub').textContent=sub||'';}
+function getJ(url,ms){var c=new AbortController();var t=setTimeout(function(){c.abort();},ms);
+  return fetch(url,{signal:c.signal}).then(function(r){clearTimeout(t);return r.json();});}
+function cmd(a){return fetch('/cmd?action='+a).then(function(r){return r.text();});}
 
-        function resume(){
-            send('RESUME');
-            var ip=localStorage.getItem('camIP');
-            if(ip){fetch('http://'+ip+'/reset',{mode:'no-cors'});}
-        }
+// One line of the rover's record -> one sentence a person can read.
+function say(p){
+  var seen=p[1]==='1', pc=p[4]+'%', c=p[7], x=parseInt(p[2],10);
+  var where=x<-40?'on the left':x>40?'on the right':'straight ahead';
+  if(c==='GOAL')return ['Arrived at the rocket. Stopping.','good'];
+  if(c.indexOf('SEARCH')===0)return ['No rocket in view. Turning to look around.',''];
+  if(c==='CANDIDATE')return ['Something looks like the rocket ('+pc+' sure). Looking again to be certain.',''];
+  if(c==='HOLD')return [seen?'Close to the rocket. Checking before stopping.':'No rocket in this picture. Taking another picture.',''];
+  if(c==='TURN_LEFT')return ['Rocket seen '+where+' ('+pc+' sure). Turning left to face it.','good'];
+  if(c==='TURN_RIGHT')return ['Rocket seen '+where+' ('+pc+' sure). Turning right to face it.','good'];
+  if(c==='SLOW'||c==='FORWARD')return ['Rocket seen '+where+' ('+pc+' sure). Moving closer.','good'];
+  if(c==='STOP')return ['Stopping.',''];
+  return [seen?'Rocket seen ('+pc+' sure).':'Looking.',''];
+}
+function clock(ms){var d=new Date(ms);function z(n){return (n<10?'0':'')+n;}return z(d.getHours())+':'+z(d.getMinutes())+':'+z(d.getSeconds());}
+var runStartClock=0;
+function showStory(text){
+  lastStory=text;
+  var rows=text.split('\n').slice(1).filter(function(l){return l.indexOf(',')>0;});
+  if(!rows.length)return;
+  var out=[],last='',n=0;
+  rows.forEach(function(l){
+    var k=l.indexOf(','), ms=parseInt(l.slice(0,k),10), s=Math.round(ms/1000), p=l.slice(k+1).split('|');
+    var when=runStartClock?clock(runStartClock+ms):s+' s';
+    if(p.length<8)return;
+    var m=say(p);
+    if(m[0]===last){n++;out[out.length-1]=out[out.length-1].replace(/( \(x\d+\))?<\/div>$/,' (x'+n+')</div>');}
+    else{last=m[0];n=1;out.push('<div class="'+m[1]+'"><span class="t">'+when+'</span>'+m[0]+'</div>');}
+  });
+  var e=$('story');e.innerHTML=out.join('');e.scrollTop=e.scrollHeight;
+}
+function loadStory(){fetch('/detlog').then(function(x){return x.text();}).then(showStory).catch(function(){});}
+function tick(){
+  getJ('/health',4000).then(function(h){
+    H=h; lostSince=0;
+    if(first){first=false;$('title').textContent='Rover: '+h.name;if(!h.run.active)loadStory();
+      // Opened by name (rover.local)? Carry on by number. Looking the name up can take
+      // 5 s every time on some laptops, which made this page think the rover was gone.
+      var ip=h.wifi.ip;
+      if(ip&&ip!=='0.0.0.0'&&location.hostname!==ip&&/[a-z]/i.test(location.hostname)){location.replace('http://'+ip+'/');return;}
+    }
+    var L=h.cam_link, r=h.run, sg=h.signal, b=h.battery;
+    var pwrBad=(b.sense_fitted&&b.low)||h.reset_reason==='BROWNOUT'||L.camera_reset_reason==='BROWNOUT';
+    // the checks, for when something is wrong
+    chk('c_rover',h.wifi.rssi<-80?'wait':'ok','Rover board: on',h.wifi.rssi<-80?'Its WiFi signal is weak. Move the hotspot or router closer.':'');
+    if(L.alive)chk('c_wire','ok','Camera: talking to the rover');
+    else chk('c_wire','bad','Camera: the rover hears nothing from it','The blue light on the rover blinks 4 times. Check that the camera has power and that its wire to the rover board is pushed in.');
+    var meter='Measure the battery pack with the multimeter (DC volts, red probe on +, black on \u2212). It should read 7.4 V to 8.2 V. Lower than that: charge or change the batteries.';
+    if(b.sense_fitted&&b.low)chk('c_pwr','bad','Power: battery is low','The blue light blinks once. '+meter);
+    else if(pwrBad)chk('c_pwr','bad','Power: it dipped and a board restarted',meter+' If the reading is good, check that the rover is not running from a USB cable only.');
+    else chk('c_pwr','ok','Power: steady');
+    chk('c_cam',sg.failed?'bad':'ok','Signals to the camera: '+(sg.failed?'the last one was not answered':'working'),sg.failed?'Press the button again. If it keeps failing, switch the rover off and on.':'');
+    if(!L.alive||pwrBad||sg.failed)$('det').open=true;
 
-        document.getElementById('camIP').value=localStorage.getItem('camIP')||'';
+    // the one line that matters
+    if(r.active){
+      wasRunning=true;pressed=0;
+      if(!runStartClock||Math.abs(Date.now()-r.seconds*1000-runStartClock)>3000)runStartClock=Date.now()-r.seconds*1000;
+      state('run','Running: '+r.seconds+' s','The rover is working by itself. Press STOP at any time.');
+      loadStory();
+    }else{
+      if(wasRunning){wasRunning=false;loadStory();}
+      if(pressed&&Date.now()-pressed>12000)pressed=0;
+      if(sg.pending===1||sg.next===1||pressed)state('spin','Starting\u2026','Waking the camera.');
+      else if(!L.alive)state('bad','The camera is not answering','Open Checks below to see what to look at.');
+      else if(sg.failed&&sg.last===1)state('bad','The camera did not start','Press START again. If it keeps failing, switch the rover off and on.');
+      else if(r.result==='target reached')state('ok','Rocket found! Arrived in '+r.seconds+' s','Ready for another run.');
+      else if(r.result==='time limit')state('ok','Did not reach the rocket in '+r.seconds+' s','Read the list below to see what the rover saw. Ready for another run.');
+      else if(r.result==='stopped by hand')state('ok','Stopped by you after '+r.seconds+' s','Ready for another run.');
+      else if(r.result==='power dip')state('bad','The run stopped: the power dipped after '+r.seconds+' s','The rover board restarted because its supply dropped. '+meter);
+      else if(pwrBad)state('','Ready, but the power has dipped','A board restarted by itself. '+meter);
+      else state('ok','Ready','Point the rover roughly at the rocket, then press START.');
+    }
+    showFound(h);
+    $('start').disabled=!L.alive||r.active||sg.pending===1||!!pressed;
+    var busy=r.active||sg.pending===1||!!pressed;
+    document.querySelectorAll('#pad button').forEach(function(x){x.disabled=busy;});
+    $('padnote').textContent=busy?'Not during a run. Press STOP first.':'Each press moves the rover one short step.';
 
-        setInterval(()=>{
-            fetch('/status').then(r=>r.text()).then(t=>document.getElementById('status').innerText=t);
-            Promise.all([fetch('/log'),fetch('/tof')]).then(([logRes,tofRes])=>Promise.all([logRes.text(),tofRes.text()])).then(([logData,tofData])=>{
-                var html='';
-                var logs=logData.split('\n').filter(l=>l).map(l=>'<div class="cam">'+l+'</div>');
-                var tofs=tofData.split('\n').filter(l=>l).map(l=>'<div class="tof">ToF: '+l+'</div>');
-                for(var i=0;i<Math.max(logs.length,tofs.length);i++){
-                    if(tofs[i])html+=tofs[i];
-                    if(logs[i])html+=logs[i];
-                }
-                document.getElementById('log').innerHTML=html;
-            });
-        },500);
-    </script>
+  }).catch(function(){
+    // A short gap is normal on WiFi: say "reconnecting" first, and only call it lost after 10 s.
+    if(!lostSince)lostSince=Date.now();
+    var s=Math.round((Date.now()-lostSince)/1000);
+    if(s<10){if(s>=2)state('spin',H?'Reconnecting\u2026 '+s+' s':'Connecting to the rover\u2026','');}
+    else state('bad','This page has lost the rover','Is the rover switched on? Is this phone or laptop on the same WiFi as the rover? The page reconnects by itself.');
+    $('start').disabled=true;
+  });
+}
+function startRun(){
+  $('start').disabled=true;pressed=Date.now();state('spin','Starting\u2026','Waking the camera.');
+  $('story').innerHTML='<div>Starting\u2026</div>';runStartClock=0;
+  cmd('START_RUN').catch(function(){pressed=0;});
+}
+// After the rover arrives, the camera sends one small picture down its wire to the
+// rover board, which serves it at /pic. The camera's WiFi stays off.
+var foundFor='', foundDone=false;
+function showFound(h){
+  var r=h.run, P=h.pic, key=r.result+r.seconds;
+  if(r.active||r.result!=='target reached'){$('foundcard').style.display='none';foundFor='';foundDone=false;return;}
+  if(foundFor!==key){foundFor=key;foundDone=false;$('found').style.display='none';$('foundwait').style.display='flex';$('foundwait').firstChild.style.display='block';}
+  $('foundcard').style.display='block';
+  if(foundDone)return;
+  if(P.state==='ready'){
+    foundDone=true;
+    var im=$('found');
+    im.onload=function(){im.style.display='block';$('foundwait').style.display='none';};
+    im.onerror=function(){foundDone=false;};
+    im.src='/pic?'+P.id+'-'+Date.now();
+  }else if(P.state==='failed'||P.state==='none'){
+    $('foundwait').firstChild.style.display='none';
+    $('foundnote').textContent='The camera could not send its picture this time.';
+  }else if(P.state==='receiving'&&P.lines>0){
+    $('foundnote').textContent='Receiving the picture from the camera\u2026 '+Math.round(100*P.got/P.lines)+'%'+(P.asks?' (try '+(P.asks+1)+')':'');
+  }else $('foundnote').textContent='Waiting for the camera\u2019s picture\u2026';
+}
+function step(a){cmd(a).catch(function(){});}
+function stopRun(){cmd('STOP').then(tick).catch(function(){});pressed=0;}
+function report(){
+  var t=$('rep');t.style.display='block';
+  t.value='ROVER REPORT\n'+JSON.stringify(H)+'\n\nLAST RUN\n'+lastStory;
+  t.select();try{document.execCommand('copy');}catch(e){}
+}
+setInterval(tick,1000);tick();
+</script>
 </body>
 </html>
 )rawliteral";
-    server.send(200, "text/html", html);
+
+void handleRoot() {
+    lastWebContactMs = millis();
+    server.send_P(200, "text/html", STUDENT_PAGE);
 }
+
 
 void handleCommand() {
     String action = server.arg("action");
     lastWebContactMs = millis();
+    // Buttons on the student page that are passed on to the camera over the wire.
+    if (action == "START_RUN") {
+        if (!cameraAlive()) { server.send(200, "text/plain", "CAMERA NOT ANSWERING"); return; }
+        if (!runActive) {
+            // If the camera's WiFi is still on from the arrival picture, it goes off first.
+            if (camNetWanted) { requestCamSignal(CAMSIG_WIFI_OFF); camSigAfter = CAMSIG_START; }
+            else requestCamSignal(CAMSIG_START);
+        }
+        server.send(200, "text/plain", "STARTING"); return;
+    }
+    if (action == "CAM_PICTURE") {      // for testing: ask the camera for a picture now
+        picState = PIC_WAITING; picLastMs = millis(); picAsks = 1; picGot = 0; picLines = 0; picHeaderSeen = false;
+        requestCamSignal(CAMSIG_PICTURE);
+        server.send(200, "text/plain", action); return;
+    }
+    if (action == "CAM_WIFI_ON" || action == "CAM_WIFI_OFF") {
+        requestCamSignal(action == "CAM_WIFI_ON" ? CAMSIG_WIFI_ON : CAMSIG_WIFI_OFF);
+        server.send(200, "text/plain", action); return;
+    }
+    if (action == "STOP") {
+        if (cameraAlive()) { requestCamSignal(CAMSIG_STOP); camSigAfter = camNetWanted ? CAMSIG_WIFI_OFF : CAMSIG_NONE; }
+    }
+    // Drive-by-hand buttons: one short step per press, so nothing keeps moving if
+    // the page or the WiFi goes away. Not during a run.
+    if (action == "STEP_FWD" || action == "STEP_BACK" || action == "TURN_LEFT" || action == "TURN_RIGHT") {
+        if (runActive || camSigWant == CAMSIG_START) { server.send(200, "text/plain", "RUN IN PROGRESS"); return; }
+        if (action == "STEP_FWD" || action == "STEP_BACK") {
+            lastWebContactMs = millis();
+            const int d = action == "STEP_FWD" ? DUTY_DRIVE : -DUTY_DRIVE;
+            drivePwm(d, d, HAND_STEP_MS);
+            currentStatus = action;
+            server.send(200, "text/plain", currentStatus); return;
+        }
+    }   // wheels stop below at once; this ends the camera's run too
     if (action.length() > 0) {
         processCommand(action, SRC_WEB);
         server.send(200, "text/plain", currentStatus);
@@ -777,6 +1238,208 @@ void handleStatus() {
     server.send(200, "text/plain", currentStatus);
 }
 
+struct Tunable { const char* name; int* value; int lo; int hi; };
+static Tunable TUNABLES[] = {
+    { "turn_ms",   &PULSE_DURATION,        20, 600 }, { "search_ms", &SEARCH_PULSE_DURATION, 20, 600 },
+    { "steer_ms",  &STEER_PULSE_DURATION,  20, 600 }, { "slow_ms",   &SLOW_PULSE_DURATION,   20, 600 },
+    { "ramp_ms",   &RAMP_MS,                0, 200 }, { "arc_ramp_ms", &ARC_RAMP_MS,       0, 200 }, { "duty_start",&DUTY_START,            0, 255 },
+    { "duty_turn", &DUTY_TURN,             60, 255 }, { "duty_drive",&DUTY_DRIVE,           60, 255 },
+    { "duty_slow", &DUTY_SLOW,             60, 255 },
+    { "arc_ms",    &ARC_MS,                20, 600 }, { "arc_outer", &ARC_OUTER,             60, 255 },
+    { "arc_inner", &ARC_INNER,              0, 255 },
+    { "left_scale", &LEFT_SCALE,           40, 100 }, { "right_scale", &RIGHT_SCALE,       40, 100 },
+    { "arc_ms_l", &ARC_MS_L,                0, 600 }, { "arc_ms_r", &ARC_MS_R,              0, 600 },
+    { "search_arc_ms_l", &SEARCH_ARC_MS_L,  0, 600 }, { "search_arc_ms_r", &SEARCH_ARC_MS_R, 0, 600 },
+    { "search_mode", &SEARCH_MODE,          0, 1 },   { "search_arc_ms", &SEARCH_ARC_MS,    20, 600 },
+};
+// /set?turn_ms=120&duty_turn=220 changes settings until the next restart;
+// /set alone lists them. Values outside the allowed range are clamped.
+void handleSet() {
+    lastWebContactMs = millis();
+    String j = "{";
+    for (Tunable &t : TUNABLES) {
+        if (server.hasArg(t.name)) *t.value = constrain(server.arg(t.name).toInt(), t.lo, t.hi);
+        if (j.length() > 1) j += ",";
+        j += "\"" + String(t.name) + "\":" + String(*t.value);
+    }
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.send(200, "application/json", j + "}");
+}
+// One timed move with separate power for each side: left and right are -255..255
+// (negative = backward), ms is how long to hold it (at most 1500). The wheels ramp
+// up, hold, ramp down and stop by themselves, so a lost connection cannot leave
+// them running. Used for tuning: /drive?l=255&r=120&ms=200
+void drivePwm(int left, int right, int ms) {
+    if (battLow) return;
+    left = constrain(left, -255, 255) * LEFT_SCALE / 100; right = constrain(right, -255, 255) * RIGHT_SCALE / 100;
+    ms = constrain(ms, 0, 1500);
+    const int ch[4] = { 0, 1, 2, 3 };                       // LF, LB, RF, RB
+    const int target[4] = { left > 0 ? left : 0, left < 0 ? -left : 0, right > 0 ? right : 0, right < 0 ? -right : 0 };
+    const int stepMs = 5;
+    const int rampMs = (left != 0 && right != 0) ? RAMP_MS : ARC_RAMP_MS;   // both sides pull twice the current
+    int steps = max(1, rampMs / stepMs);
+    stopMotors();
+    motorsRunning = true; motionSource = SRC_WEB; lastWebContactMs = millis();
+    // Both sides wanted: bring one side up, then the other (see startLeftFirst).
+    const bool both = (left != 0 && right != 0), leftFirst = startLeftFirst;
+    if (both) startLeftFirst = !startLeftFirst;
+    for (int pass = 0; pass < (both ? 2 : 1); pass++) {
+        const bool doLeft = both ? ((pass == 0) == leftFirst) : true, doRight = both ? !doLeft : true;
+        for (int k = 1; k <= steps; k++) {
+            for (int i = 0; i < 4; i++) if (target[i] > 0 && (i < 2 ? doLeft : doRight)) {
+                int from = min(DUTY_START, target[i]);
+                ledcWrite(ch[i], from + (long)(target[i] - from) * k / steps);
+            }
+            if (rampMs > 0) delay(stepMs);
+        }
+    }
+    delay(ms);
+    for (int pass = 0; pass < (both ? 2 : 1); pass++) {      // stop in the same order as the start (undoes the twist)
+        const bool doLeft = both ? ((pass == 0) == leftFirst) : true, doRight = both ? !doLeft : true;
+        for (int k = steps - 1; k >= 0; k--) {
+            for (int i = 0; i < 4; i++) if (target[i] > 0 && (i < 2 ? doLeft : doRight)) ledcWrite(ch[i], (long)target[i] * k / steps);
+            if (rampMs > 0) delay(stepMs);
+        }
+    }
+    for (int i = 0; i < 4; i++) ledcWrite(ch[i], 0);
+    motorsRunning = false; motorsStoppedAtMs = millis();
+}
+void handleDrive() {
+    lastWebContactMs = millis();
+    drivePwm(server.arg("l").toInt(), server.arg("r").toInt(), server.arg("ms").toInt());
+    currentStatus = "DRIVE";
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.send(200, "text/plain", "ok");
+}
+// ----- Power logger (diagnostic) -----
+// Records the board's own 3.3 V supply about 5000 times a second while the motors
+// start, so a supply dip can be seen instead of guessed. Wiring: ONE jumper from a
+// 3.3 V pin (the "V" pin of any header, check it reads 3.3 V first) to the "S" pin
+// of GPIO34. The pin reads true volts up to about 3.1 V and flattens above that,
+// so a healthy supply shows as "3.1 V or more" and any dip below it shows exactly.
+//   /pwrlog?l=255&r=255&ms=300          hard start, both sides forward, 300 ms
+//   /pwrlog?l=255&r=-255&ms=300&ramp=40 spin with a 40 ms ramp
+//   /pwrlog?l=0&r=0&ms=300              no motors: the resting level
+// The chip's brownout restart is switched off only while it records, so it can
+// report the dip instead of restarting, then switched back on.
+#define PWRLOG_PIN      34
+#define PWRLOG_PERIOD_US 200
+#define PWRLOG_MAX      6000
+static uint16_t pwrSamples[PWRLOG_MAX];
+void handlePwrLog() {
+    lastWebContactMs = millis();
+    int left  = constrain(server.arg("l").toInt(), -255, 255);
+    int right = constrain(server.arg("r").toInt(), -255, 255);
+    int ms    = constrain(server.arg("ms").toInt(), 0, 800);
+    int ramp  = constrain(server.arg("ramp").toInt(), 0, 400);
+    int stagger = constrain(server.arg("stagger").toInt(), 0, 400);   // the right side starts this much later than the left
+    bool keepBod = server.arg("bod") == "1";       // bod=1 leaves the brownout restart on
+    const int preMs = 60, postMs = 140;
+    ms = min(ms + stagger, 900);
+    const int total = min(PWRLOG_MAX, (preMs + ms + postMs) * 1000 / PWRLOG_PERIOD_US);
+    const int target[4] = { left > 0 ? left : 0, left < 0 ? -left : 0, right > 0 ? right : 0, right < 0 ? -right : 0 };
+    analogSetPinAttenuation(PWRLOG_PIN, ADC_11db);
+    stopMotors();
+    uint32_t savedBod = READ_PERI_REG(RTC_CNTL_BROWN_OUT_REG);
+    if (!keepBod) WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
+    pwrCrashMagic = 0xB105F00D; pwrCrashMinMv = 9999;
+    motorsRunning = true; motionSource = SRC_WEB;
+    uint32_t t0 = micros();
+    int phase = 0;                                   // 0 before, 1 motors on, 2 after
+    for (int n = 0; n < total; n++) {
+        uint32_t due = t0 + (uint32_t)n * PWRLOG_PERIOD_US;
+        while ((int32_t)(micros() - due) < 0) { }
+        int tMs = n * PWRLOG_PERIOD_US / 1000;
+        if (phase == 0 && tMs >= preMs) phase = 1;
+        if (phase == 1) {
+            int on = tMs - preMs;
+            if (on >= ms) { for (int i = 0; i < 4; i++) ledcWrite(i, 0); phase = 2; }
+            else for (int i = 0; i < 4; i++) if (target[i] > 0) {
+                int t = on - (i >= 2 ? stagger : 0);       // channels 2 and 3 are the right side
+                if (t < 0) continue;
+                int d = (ramp > 0 && t < ramp) ? min(DUTY_START, target[i]) + (long)(target[i] - min(DUTY_START, target[i])) * t / ramp : target[i];
+                ledcWrite(i, d);
+            }
+        }
+        uint16_t mv = analogReadMilliVolts(PWRLOG_PIN);
+        pwrSamples[n] = mv;
+        if (mv < pwrCrashMinMv) pwrCrashMinMv = mv;
+    }
+    for (int i = 0; i < 4; i++) ledcWrite(i, 0);
+    motorsRunning = false; motorsStoppedAtMs = millis();
+    uint32_t tookUs = micros() - t0;
+    WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, savedBod);
+    pwrCrashMagic = 0;
+
+    long restSum = 0; int restN = preMs * 1000 / PWRLOG_PERIOD_US - 10;
+    for (int n = 0; n < restN; n++) restSum += pwrSamples[n];
+    int minMv = 9999, minAt = 0, b30 = 0, b28 = 0, b26 = 0;
+    for (int n = 0; n < total; n++) {
+        int v = pwrSamples[n];
+        if (v < minMv) { minMv = v; minAt = n; }
+        if (v < 3000) b30++; if (v < 2800) b28++; if (v < 2600) b26++;
+    }
+    const float perMs = PWRLOG_PERIOD_US / 1000.0f;
+    String j = "{\"pin\":" + String(PWRLOG_PIN) + ",\"l\":" + String(left) + ",\"r\":" + String(right) + ",\"ms\":" + String(ms) + ",\"ramp\":" + String(ramp);
+    j += ",\"samples\":" + String(total) + ",\"took_ms\":" + String(tookUs / 1000) + ",\"motors_on_at_ms\":" + String(preMs);
+    j += ",\"rest_mv\":" + String(restSum / max(1, restN)) + ",\"min_mv\":" + String(minMv) + ",\"min_at_ms\":" + String(minAt * perMs, 1);
+    j += ",\"ms_below_3000\":" + String(b30 * perMs, 1) + ",\"ms_below_2800\":" + String(b28 * perMs, 1) + ",\"ms_below_2600\":" + String(b26 * perMs, 1);
+    j += ",\"trace_step_ms\":2,\"trace_min_mv\":[";     // lowest reading in each 2 ms slice
+    const int per = 2000 / PWRLOG_PERIOD_US;
+    for (int n = 0; n + per <= total; n += per) {
+        int lo = 9999; for (int k = 0; k < per; k++) lo = min(lo, (int)pwrSamples[n + k]);
+        if (n) j += ","; j += String(lo);
+    }
+    j += "]}";
+    currentStatus = "PWRLOG";
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.send(200, "application/json", j);
+}
+// /detlog: one line per camera picture of the current or last run:
+//   ms since run start, frame|seen|offset_x|offset_y|confidence|box_w|box_h|command
+// /pic: the arrival picture the camera sent down the wire (a small JPEG).
+void handlePic() {
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.sendHeader("Cache-Control", "no-store");
+    if (picState != PIC_READY) { server.send(404, "text/plain", "no picture"); return; }
+    server.send_P(200, "image/jpeg", (const char*)picBuf, picLen);
+}
+void handleDetLog() {
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, "text/plain", "");
+    String chunk = "run " + runResult + ", " + String(runActive ? (millis() - runStartedMs) / 1000 : runLastSeconds) + " s, " + String(detLogCount) + " pictures\n";
+    for (int i = 0; i < detLogCount; i++) {
+        chunk += String(detLog[i].ms) + "," + detLog[i].line + "\n";
+        if (chunk.length() > 1000) { server.sendContent(chunk); chunk = ""; }
+    }
+    if (chunk.length()) server.sendContent(chunk);
+    server.sendContent("");
+}
+// /i2cscan: is anything answering on the distance sensor's two wires?
+// Reports the resting level of each wire (both should be HIGH: the sensor board
+// pulls them up, so LOW or floating means no power or a wire off) and every
+// address that answers (the VL53L0X answers at 0x29).
+void handleI2cScan() {
+    Wire.end();
+    pinMode(21, INPUT_PULLDOWN); pinMode(22, INPUT_PULLDOWN); delay(5);
+    const int sda = digitalRead(21), scl = digitalRead(22);
+    // Same pins with the board's own weak pull-up: HIGH now but LOW above means the
+    // pin is connected to nothing; LOW both times means it is held to ground.
+    pinMode(21, INPUT_PULLUP); pinMode(22, INPUT_PULLUP); delay(5);
+    const int sdaUp = digitalRead(21), sclUp = digitalRead(22);
+    Wire.begin(21, 22);
+    String found = "";
+    for (uint8_t a = 1; a < 127; a++) {
+        Wire.beginTransmission(a);
+        if (Wire.endTransmission() == 0) { if (found.length()) found += ","; found += "\"0x" + String(a, HEX) + "\""; }
+    }
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.send(200, "application/json", "{\"sda_io21_high\":" + String(sda ? "true" : "false") +
+                ",\"scl_io22_high\":" + String(scl ? "true" : "false") + ",\"sda_state\":\"" + String(sda ? "driven high (sensor connected)" : sdaUp ? "not connected to anything" : "held to ground") +
+                "\",\"scl_state\":\"" + String(scl ? "driven high (sensor connected)" : sclUp ? "not connected to anything" : "held to ground") +
+                "\",\"answering\":[" + found + "]}");
+}
 void handleHealth() {
     server.sendHeader("Access-Control-Allow-Origin", "*");
     server.send(200, "application/json", healthJson());
@@ -860,20 +1523,53 @@ void processCommand(String cmd, Source src) {
         currentStatus = "BACKWARD";
     }
     else if (cmd == "TURN_LEFT") {
-        turnLeft();
-        delay(PULSE_DURATION);
-        stopMotors();
-        currentStatus = "TURN_LEFT";
+        if (src == SRC_CAM) {
+            // The camera is lining up on the target: curve toward it while rolling
+            // forward. Measured on the rover, a forward curve turns it by the same
+            // amount every time, where turning on the spot often stalls.
+            if (tofAvailable && isObstacleAhead()) {
+                stopMotors();
+                currentStatus = "TARGET_REACHED";
+            } else {
+                drivePwm(ARC_INNER, ARC_OUTER, ARC_MS_L ? ARC_MS_L : ARC_MS);
+                currentStatus = "TURN_LEFT";
+            }
+        } else {
+            // From the web page or USB: turn without travelling. A forward curve then
+            // a backward curve, because a spin on the spot scrubs the wheels and
+            // pulls the supply down even with a gentle start.
+            drivePwm(ARC_INNER, ARC_OUTER, ARC_MS_L ? ARC_MS_L : ARC_MS);
+            delay(60);
+            drivePwm(-ARC_OUTER, -ARC_INNER, ARC_MS_L ? ARC_MS_L : ARC_MS);
+            motionSource = commandSource;
+            currentStatus = "TURN_LEFT";
+        }
     }
     else if (cmd == "TURN_RIGHT") {
-        turnRight();
-        delay(PULSE_DURATION);
-        stopMotors();
-        currentStatus = "TURN_RIGHT";
+        if (src == SRC_CAM) {
+            // The camera is lining up on the target: curve toward it while rolling
+            // forward. Measured on the rover, a forward curve turns it by the same
+            // amount every time, where turning on the spot often stalls.
+            if (tofAvailable && isObstacleAhead()) {
+                stopMotors();
+                currentStatus = "TARGET_REACHED";
+            } else {
+                drivePwm(ARC_OUTER, ARC_INNER, ARC_MS_R ? ARC_MS_R : ARC_MS);
+                currentStatus = "TURN_RIGHT";
+            }
+        } else {
+            drivePwm(ARC_OUTER, ARC_INNER, ARC_MS_R ? ARC_MS_R : ARC_MS);
+            delay(60);
+            drivePwm(-ARC_INNER, -ARC_OUTER, ARC_MS_R ? ARC_MS_R : ARC_MS);
+            motionSource = commandSource;
+            currentStatus = "TURN_RIGHT";
+        }
     }
     else if (cmd == "STOP") {
         stopMotors();
         isPaused = true;
+        runMagic = 0;
+        if (runActive) { runActive = false; runResult = "stopped by hand"; runLastSeconds = (millis() - runStartedMs) / 1000; }
         currentStatus = "PAUSED";
     }
     else if (cmd == "RESUME") {
@@ -881,6 +1577,7 @@ void processCommand(String cmd, Source src) {
         currentStatus = "RESUMED";
     }
     else if (cmd == "SLOW") {
+        nextDuty = DUTY_SLOW;
         forward();
         delay(SLOW_PULSE_DURATION);
         stopMotors();
@@ -914,9 +1611,17 @@ void processCommand(String cmd, Source src) {
                 return;
             }
         }
-        turnRight();
-        delay(PULSE_DURATION);
-        stopMotors();
+        if (SEARCH_MODE == 1) {
+            const int ms = SEARCH_ARC_MS_R ? SEARCH_ARC_MS_R : SEARCH_ARC_MS;
+            drivePwm(ARC_OUTER, ARC_INNER, ms);      // roll forward, curving right
+            delay(60);
+            drivePwm(-ARC_INNER, -ARC_OUTER, ms);    // roll back, still turning right
+            motionSource = commandSource;
+        } else {
+            turnRight();
+            delay(SEARCH_PULSE_DURATION);
+            stopMotors();
+        }
         currentStatus = "SEARCH_RIGHT";
     }
     else if (cmd == "SEARCH_LEFT") {
@@ -930,9 +1635,17 @@ void processCommand(String cmd, Source src) {
                 return;
             }
         }
-        turnLeft();
-        delay(PULSE_DURATION);
-        stopMotors();
+        if (SEARCH_MODE == 1) {
+            const int ms = SEARCH_ARC_MS_L ? SEARCH_ARC_MS_L : SEARCH_ARC_MS;
+            drivePwm(ARC_INNER, ARC_OUTER, ms);      // roll forward, curving left
+            delay(60);
+            drivePwm(-ARC_OUTER, -ARC_INNER, ms);    // roll back, still turning left
+            motionSource = commandSource;
+        } else {
+            turnLeft();
+            delay(SEARCH_PULSE_DURATION);
+            stopMotors();
+        }
         currentStatus = "SEARCH_LEFT";
     }
     else if (cmd == "IP" || cmd == "STATUS") {
@@ -992,6 +1705,7 @@ void processCommand(String cmd, Source src) {
 // ============================================================================
 
 void forward() {
+    if (nextDuty < 0) nextDuty = DUTY_DRIVE;
     if (tofAvailable) {
         int dist = readTofCm();
         if (isTrackingTarget && dist > 0 && dist < TARGET_DISTANCE_CM) {
@@ -1011,14 +1725,17 @@ void forward() {
 }
 
 void backward() {
+    nextDuty = DUTY_DRIVE;
     setMotors(false, true, false, true);
 }
 
 void turnLeft() {
+    nextDuty = DUTY_TURN;
     setMotors(false, true, true, false);
 }
 
 void turnRight() {
+    nextDuty = DUTY_TURN;
     setMotors(true, false, false, true);
 }
 
@@ -1041,10 +1758,62 @@ void setMotors(bool leftFwd, bool leftBwd, bool rightFwd, bool rightBwd) {
     if (any && battLow) {
         leftFwd = leftBwd = rightFwd = rightBwd = any = false;
     }
-    digitalWrite(LEFT_FWD, leftFwd ? HIGH : LOW);
-    digitalWrite(LEFT_BWD, leftBwd ? HIGH : LOW);
-    digitalWrite(RIGHT_FWD, rightFwd ? HIGH : LOW);
-    digitalWrite(RIGHT_BWD, rightBwd ? HIGH : LOW);
+    // Ramp instead of switching hard: first ease off every pin that must stop,
+    // then ease on the ones that must run. Smoother wheels, smaller current spike.
+    static int cur[4] = { 0, 0, 0, 0 };          // PWM channels: LF, LB, RF, RB
+    const bool want[4] = { leftFwd, leftBwd, rightFwd, rightBwd };
+    int duty = nextDuty < 0 ? 255 : constrain(nextDuty, 0, 255);
+    nextDuty = -1;
+    const int stepMs = 5;
+    const bool bothSides = (leftFwd || leftBwd) && (rightFwd || rightBwd);
+    static int lastRampMs = 0;                     // ease off as gently as the move was started
+    const int rampMs = any ? (bothSides ? RAMP_MS : ARC_RAMP_MS) : lastRampMs;
+    if (any) lastRampMs = rampMs;
+    int steps = max(1, rampMs / stepMs);
+    bool mustDrop = false, mustRise = false;
+    for (int i = 0; i < 4; i++) {
+        if (!want[i] && cur[i] > 0) mustDrop = true;
+        if (want[i] && cur[i] != duty) mustRise = true;
+    }
+    if (mustDrop) {
+        // A straight move that started one side first also stops that side first:
+        // the side that led by 200 ms at the start now trails by 200 ms, so the small
+        // twist of the start is undone and the rover ends up pointing where it began.
+        const bool leftOn = cur[0] > 0 || cur[1] > 0, rightOn = cur[2] > 0 || cur[3] > 0;
+        const bool stagStop = leftOn && rightOn && !any && lastStartStaggered;
+        for (int pass = 0; pass < (stagStop ? 2 : 1); pass++) {
+            const bool doLeft = stagStop ? ((pass == 0) == lastLeadLeft) : true, doRight = stagStop ? !doLeft : true;
+            int from[4]; for (int i = 0; i < 4; i++) from[i] = cur[i];
+            for (int k = 1; k <= steps; k++) {
+                for (int i = 0; i < 4; i++) if (!want[i] && from[i] > 0 && (i < 2 ? doLeft : doRight)) {
+                    cur[i] = from[i] - (long)from[i] * k / steps;
+                    ledcWrite(i, cur[i]);
+                }
+                if (rampMs > 0) delay(stepMs);
+            }
+        }
+    }
+    if (mustRise) {
+        // Both sides wanted: bring one side up, then the other (see startLeftFirst).
+        const int passes = bothSides ? 2 : 1;
+        const bool leftFirst = startLeftFirst;
+        if (bothSides) startLeftFirst = !startLeftFirst;
+        lastStartStaggered = bothSides; lastLeadLeft = leftFirst;
+        for (int pass = 0; pass < passes; pass++) {
+            const bool doLeft = bothSides ? ((pass == 0) == leftFirst) : true, doRight = bothSides ? !doLeft : true;
+            int from[4];
+            for (int i = 0; i < 4; i++) from[i] = (want[i] && cur[i] < DUTY_START) ? min(DUTY_START, duty) : cur[i];
+            for (int k = 1; k <= steps; k++) {
+                for (int i = 0; i < 4; i++) if (want[i] && (i < 2 ? doLeft : doRight)) {
+                    int target = duty * (i < 2 ? LEFT_SCALE : RIGHT_SCALE) / 100;
+                    cur[i] = from[i] + (long)(target - from[i]) * k / steps;
+                    ledcWrite(i, cur[i]);
+                }
+                if (rampMs > 0) delay(stepMs);
+            }
+        }
+    }
+    for (int i = 0; i < 4; i++) if (!want[i]) { cur[i] = 0; ledcWrite(i, 0); }
     if (any) {
         motionSource = commandSource;
     } else if (motorsRunning) {

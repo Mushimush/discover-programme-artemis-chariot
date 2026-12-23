@@ -94,7 +94,7 @@
 #define EI_CLASSIFIER_PROJECT_ID                 1190829
 #define EI_CLASSIFIER_PROJECT_OWNER              "stanleytan"
 #define EI_CLASSIFIER_PROJECT_NAME               "rover-rocket-detector"
-#define EI_CLASSIFIER_PROJECT_DEPLOY_VERSION     3
+#define EI_CLASSIFIER_PROJECT_DEPLOY_VERSION     6
 // How many values the ML model expects, i.e. what the preprocessing (DSP) block outputs.
 #define EI_CLASSIFIER_NN_INPUT_FRAME_SIZE        27648
 // Sample frames per inference (window size * frequency). For images: width * height.
@@ -232,7 +232,7 @@
 // Studio version that generated this library.
 #define EI_STUDIO_VERSION_MAJOR             1
 #define EI_STUDIO_VERSION_MINOR             98
-#define EI_STUDIO_VERSION_PATCH             19
+#define EI_STUDIO_VERSION_PATCH             23
 
 #if ((EI_CLASSIFIER_INFERENCING_ENGINE == EI_CLASSIFIER_TFLITE) ||      (EI_CLASSIFIER_INFERENCING_ENGINE == EI_CLASSIFIER_DRPAI)) &&      EI_CLASSIFIER_USE_FULL_TFLITE == 1
 
