@@ -146,8 +146,9 @@ def diagnose(rover_host, rover, cam_host, cam):
         elif tof.get("ok"):
             out.append((OK, f"Distance sensor works ({tof.get('cm')} cm ahead)", ""))
         else:
-            out.append((FAIL, "Distance (ToF) sensor not answering",
-                        "Check its 4 wires on the I2C header: VIN to 3.3V, GND to GND, SDA to SDA (21), "
+            out.append((INFO, "No distance (ToF) sensor found. It is optional: the rover still finds the rocket with its camera, "
+                              "but it does not stop for walls or obstacles.",
+                        "If a sensor is fitted, check its 4 wires: VIN to 3.3V, GND to GND, SDA to SDA (21), "
                         "SCL to SCL (22). SDA and SCL swapped is the usual mistake."))
 
     # ---- 2. Camera board ----

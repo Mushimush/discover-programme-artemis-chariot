@@ -416,6 +416,10 @@ struct RunPic { uint32_t frame; uint32_t ms; uint16_t len; };
 RunPic runPics[RUNPIC_SLOTS];
 uint8_t *runPicData = NULL;       // RUNPIC_SLOTS * RUNPIC_MAX bytes of PSRAM
 uint32_t runPicCount = 0;         // pictures stored in this run (may exceed the slots)
+// The picture shown on the rover's page after an arrival is the last one in which the
+// rocket was recognised (the very last pictures are too close to show anything).
+int32_t curPicIdx = -1;           // number of the stored picture being judged now, -1 if it was not stored
+int32_t lastSeenPicIdx = -1;      // number of the last stored picture with the rocket in it, -1 if none
 extern uint32_t runStartMs;
 extern bool runMode, wifiIsOff;
 #ifndef CAM_WIFI_AT_START
@@ -646,12 +650,20 @@ bool arrivalPicPending = false, arrivalPicResend = false, arrivalPicFresh = true
 bool takeArrivalPicture(void) {
     if (!arrivalRgb) arrivalRgb = (uint8_t*)ps_malloc(160 * 120 * 2);
     if (!arrivalRgb) return false;
-    camera_fb_t *fb = esp_camera_fb_get();          // the first one may be a picture taken earlier
-    if (fb) esp_camera_fb_return(fb);
-    fb = esp_camera_fb_get();
-    if (!fb) return false;
-    const bool ok = jpg2rgb565(fb->buf, fb->len, arrivalRgb, JPG_SCALE_2X);
-    esp_camera_fb_return(fb);
+    bool ok = false;
+    // After a run: the last stored picture with the rocket in it, if it is still in memory.
+    if (runPicData && lastSeenPicIdx >= 0 && (uint32_t)lastSeenPicIdx < runPicCount && runPicCount - (uint32_t)lastSeenPicIdx <= RUNPIC_SLOTS) {
+        const uint32_t slot = (uint32_t)lastSeenPicIdx % RUNPIC_SLOTS;
+        ok = jpg2rgb565(runPicData + (size_t)slot * RUNPIC_MAX, runPics[slot].len, arrivalRgb, JPG_SCALE_2X);
+    }
+    if (!ok) {                                      // otherwise what the camera sees now
+        camera_fb_t *fb = esp_camera_fb_get();      // the first one may be a picture taken earlier
+        if (fb) esp_camera_fb_return(fb);
+        fb = esp_camera_fb_get();
+        if (!fb) return false;
+        ok = jpg2rgb565(fb->buf, fb->len, arrivalRgb, JPG_SCALE_2X);
+        esp_camera_fb_return(fb);
+    }
     if (!ok) return false;
     // The shrinker writes each pixel's two bytes in the opposite order to the one the
     // JPEG maker reads (seen 2026-12-22: scrambled colours), so swap them.
@@ -768,7 +780,7 @@ void serviceLink(void) {
         if (wifiOffRun) { pausedBeforeWifiOff = inferencePaused; inferencePaused = false; }
         if (runMode) {
             resetGoalState();
-            runPicCount = 0;
+            runPicCount = 0; curPicIdx = -1; lastSeenPicIdx = -1;
             runGoalSeenMs = 0; runStartMs = millis();
             strcpy(runLastResult, "running");
             sendToRover("RUN_START", false);      // the rover board un-pauses itself on this
@@ -1052,6 +1064,7 @@ void loop()
         // the rover away from what it has just seen) until three pictures in a row
         // show nothing.
         noDetectionCount = 0;
+        if (curPicIdx >= 0) lastSeenPicIdx = curPicIdx;
         sendToRover("DET|" + String(detFrame++) + "|1|" + String(latest_detection.offset_x) + "|" + String(latest_detection.offset_y) + "|" +
                     String((int)(latest_detection.confidence * 100)) + "|" + String(latest_detection.scaled_w) + "|" +
                     String(latest_detection.scaled_h) + "|CANDIDATE", false);
@@ -1142,6 +1155,7 @@ void loop()
     // rover's WiFi is the steadier of the two, so tools follow a run through it.
     {
         const bool seen = latest_detection.has_detection;
+        if (seen && curPicIdx >= 0) lastSeenPicIdx = curPicIdx;
         sendToRover("DET|" + String(detFrame++) + "|" + String(seen ? 1 : 0) + "|" +
                     String(seen ? latest_detection.offset_x : 0) + "|" + String(seen ? latest_detection.offset_y : 0) + "|" +
                     String(seen ? (int)(latest_detection.confidence * 100) : 0) + "|" +
@@ -1914,8 +1928,9 @@ bool ei_camera_capture(uint32_t img_width, uint32_t img_height, uint8_t *out_buf
        const uint32_t slot = runPicCount % RUNPIC_SLOTS;
        memcpy(runPicData + (size_t)slot * RUNPIC_MAX, fb->buf, fb->len);
        runPics[slot].frame = detFrame; runPics[slot].ms = millis() - runStartMs; runPics[slot].len = fb->len;
+       curPicIdx = (int32_t)runPicCount;
        runPicCount++;
-   }
+   } else curPicIdx = -1;
    bool converted = fmt2rgb888(fb->buf, fb->len, PIXFORMAT_JPEG, snapshot_buf);
 
    esp_camera_fb_return(fb);
